@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from notifications.errors import (
+    IdempotencyConflictError,
     InvalidParamsError,
     InvalidTransitionError,
     JobNotFoundError,
@@ -86,7 +87,8 @@ def register_error_handlers(app: FastAPI) -> None:
         _request: Request, exc: InvalidParamsError
     ) -> JSONResponse:
         details = [
-            ErrorDetail(field=err.field, issue=err.message) for err in exc.details
+            ErrorDetail(field=err.field, issue=err.message)
+            for err in exc.field_errors
         ]
         return error_response(
             400,
@@ -100,6 +102,12 @@ def register_error_handlers(app: FastAPI) -> None:
         _request: Request, _exc: JobNotFoundError
     ) -> JSONResponse:
         return error_response(404, "notification_not_found", "уведомление не найдено")
+
+    @app.exception_handler(IdempotencyConflictError)
+    async def handle_idempotency_conflict(
+        _request: Request, exc: IdempotencyConflictError
+    ) -> JSONResponse:
+        return error_response(409, "idempotency_conflict", exc.message)
 
     @app.exception_handler(InvalidTransitionError)
     async def handle_invalid_transition(
