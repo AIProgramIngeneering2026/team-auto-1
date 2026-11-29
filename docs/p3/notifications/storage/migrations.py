@@ -20,9 +20,15 @@ def apply_migrations(
 ) -> list[str]:
     """Применить все неприменённые *.sql миграции в лексикографическом порядке.
 
-    Возвращает список версий, применённых в этом запуске. Повторный вызов
-    идемпотентен и возвращает пустой список.
+    Каждая миграция и её регистрация в ``schema_migrations`` выполняются
+    атомарно в одной транзакции (внутри .sql-файлов не должно быть
+    явных BEGIN/COMMIT). Повторный вызов идемпотентен.
     """
+    if str(db_path) == ":memory:":
+        raise ValueError(
+            "apply_migrations требует путь к файлу БД SQLite, а не ':memory:'"
+        )
+
     migrations_path = Path(migrations_dir)
     if not migrations_path.is_dir():
         raise FileNotFoundError(f"директория миграций не найдена: {migrations_path}")
@@ -30,9 +36,10 @@ def apply_migrations(
     sql_files = sorted(migrations_path.glob("*.sql"))
     applied_now: list[str] = []
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -41,7 +48,6 @@ def apply_migrations(
             )
             """
         )
-        conn.commit()
 
         already_applied = {
             row[0]
@@ -54,12 +60,21 @@ def apply_migrations(
                 continue
 
             sql = sql_file.read_text(encoding="utf-8")
-            with conn:
-                conn.executescript(sql)
+            try:
+                # executescript делает неявный COMMIT до старта, поэтому BEGIN
+                # передаётся в начало скрипта и оставляет транзакцию открытой
+                # до записи версии и явного COMMIT.
+                conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\n")
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                     (version, datetime.now(timezone.utc).isoformat()),
                 )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
             applied_now.append(version)
     finally:
         conn.close()
