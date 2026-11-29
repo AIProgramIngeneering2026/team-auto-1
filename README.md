@@ -28,5 +28,3 @@
 ```sh
 python -m pytest docs/p3/tests
 ```
-
-[Наш API против нарушений](docs/api-violations.md)
