@@ -1,0 +1,209 @@
+"""HTTP API поверх ядра сервиса уведомлений (docs/api/openapi.yaml).
+
+Запуск локально (после применения миграций):
+    uvicorn notifications.api.app:app --reload
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from notifications.api.errors import ApiError, ErrorDetail, register_error_handlers
+from notifications.api.schemas import serialize_job
+from notifications.dispatcher import Dispatcher
+from notifications.job import Job
+from notifications.registry import Registry, default_registry
+from notifications.repository import JobRepository
+from notifications.storage.sqlite_repository import SQLiteJobRepository
+from notifications.tools.base import SendParams
+
+_MAX_IDEMPOTENCY_KEY_LEN = 128
+
+
+def _resolve_openapi_path() -> Path | None:
+    env_path = os.environ.get("OPENAPI_SPEC_PATH")
+    if env_path:
+        candidate = Path(env_path)
+        return candidate if candidate.is_file() else None
+
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[3] / "api" / "openapi.yaml",          # docs/p3/notifications/api/app.py
+        here.parents[2] / "docs" / "api" / "openapi.yaml", # notifications/api/app.py в корне
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _validate_idempotency_key(raw_key: str | None) -> str:
+    if raw_key is None or not raw_key.strip():
+        raise ApiError(
+            status_code=400,
+            code="missing_idempotency_key",
+            message="заголовок Idempotency-Key обязателен",
+        )
+    if len(raw_key) > _MAX_IDEMPOTENCY_KEY_LEN or not all(
+        32 <= ord(ch) <= 126 for ch in raw_key
+    ):
+        raise ApiError(
+            status_code=400,
+            code="invalid_params",
+            message="параметры запроса некорректны",
+            details=[
+                ErrorDetail(
+                    field="Idempotency-Key",
+                    issue="должен содержать 1–128 печатных ASCII-символов",
+                )
+            ],
+        )
+    return raw_key
+
+
+async def _parse_json_object(request: Request) -> dict[str, Any]:
+    raw_body = await request.body()
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(
+            status_code=400,
+            code="bad_request",
+            message="тело запроса не является корректным JSON",
+        ) from None
+
+    if not isinstance(data, dict):
+        raise ApiError(
+            status_code=400,
+            code="bad_request",
+            message="тело запроса должно быть JSON-объектом",
+        )
+    return data
+
+
+def _extract_create_fields(body: dict[str, Any]) -> tuple[str, str, str]:
+    channel = body.get("channel")
+    if channel is None or not isinstance(channel, str) or not channel:
+        raise ApiError(
+            status_code=400,
+            code="invalid_params",
+            message="параметры запроса некорректны",
+            details=[
+                ErrorDetail(field="channel", issue="канал обязателен и должен быть строкой")
+            ],
+        )
+
+    type_errors: list[ErrorDetail] = []
+    recipient = body.get("recipient", "")
+    text = body.get("text", "")
+
+    if recipient is None:
+        recipient = ""
+    elif not isinstance(recipient, str):
+        type_errors.append(ErrorDetail(field="recipient", issue="должен быть строкой"))
+
+    if text is None:
+        text = ""
+    elif not isinstance(text, str):
+        type_errors.append(ErrorDetail(field="text", issue="должен быть строкой"))
+
+    if type_errors:
+        raise ApiError(
+            status_code=400,
+            code="invalid_params",
+            message="параметры запроса некорректны",
+            details=type_errors,
+        )
+
+    return channel, recipient, text
+
+
+def create_app(
+    repository: JobRepository | None = None,
+    registry: Registry | None = None,
+    dispatcher: Dispatcher | None = None,
+    *,
+    auto_dispatch: bool = True,
+) -> FastAPI:
+    """Собрать FastAPI-приложение с внедрёнными зависимостями ядра."""
+    repo = repository or SQLiteJobRepository(
+        os.environ.get("NOTIFICATIONS_DB", "notifications.db")
+    )
+    reg = registry or default_registry()
+    disp = dispatcher or Dispatcher(registry=reg, repository=repo)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Перезапуск сервиса: Job в sending -> undelivered (error = interrupted)
+        disp.recover_interrupted()
+        yield
+
+    app = FastAPI(title="Notification Service API", version="1.0.0", lifespan=lifespan)
+    register_error_handlers(app)
+
+    # Контракт docs/api/openapi.yaml — единственный источник истины
+    openapi_path = _resolve_openapi_path()
+    if openapi_path is not None:
+        openapi_spec = yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
+        app.openapi = lambda: openapi_spec  # type: ignore[method-assign]
+
+    router = APIRouter(prefix="/api/v1")
+
+    @router.post("/notifications", status_code=202)
+    async def create_notification(
+        request: Request, background_tasks: BackgroundTasks
+    ) -> JSONResponse:
+        _validate_idempotency_key(request.headers.get("Idempotency-Key"))
+        body = await _parse_json_object(request)
+        channel, recipient, text = _extract_create_fields(body)
+
+        # Проверка канала и параметров строго до создания Job
+        tool = reg.get(channel)
+        tool.ensure_valid(SendParams(recipient=recipient, text=text))
+
+        job = Job(
+            job_id=str(uuid.uuid4()),
+            channel=channel,
+            recipient=recipient,
+            text=text,
+        )
+        repo.add(job)
+
+        if auto_dispatch:
+            background_tasks.add_task(disp.dispatch, job.id)
+
+        return JSONResponse(status_code=202, content=serialize_job(job))
+
+    @router.get("/notifications/{notification_id}", status_code=200)
+    async def get_notification(notification_id: str) -> JSONResponse:
+        job = repo.get(notification_id)
+        return JSONResponse(status_code=200, content=serialize_job(job))
+
+    @router.post("/notifications/{notification_id}/cancel", status_code=200)
+    async def cancel_notification(notification_id: str) -> JSONResponse:
+        job = disp.cancel(notification_id)
+        return JSONResponse(status_code=200, content=serialize_job(job))
+
+    @router.get("/healthz", status_code=200)
+    async def health_check() -> JSONResponse:
+        try:
+            if isinstance(repo, SQLiteJobRepository):
+                repo.ping()
+        except Exception:
+            return JSONResponse(status_code=503, content={"status": "degraded"})
+        return JSONResponse(status_code=200, content={"status": "ok"})
+
+    app.include_router(router)
+    return app
+
+
+app = create_app()
