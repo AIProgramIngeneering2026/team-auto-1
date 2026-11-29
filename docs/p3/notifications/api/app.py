@@ -26,8 +26,24 @@ from notifications.repository import JobRepository
 from notifications.storage.sqlite_repository import SQLiteJobRepository
 from notifications.tools.base import SendParams
 
-OPENAPI_PATH = Path(__file__).resolve().parents[3] / "api" / "openapi.yaml"
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+
+
+def _resolve_openapi_path() -> Path | None:
+    env_path = os.environ.get("OPENAPI_SPEC_PATH")
+    if env_path:
+        candidate = Path(env_path)
+        return candidate if candidate.is_file() else None
+
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[3] / "api" / "openapi.yaml",          # docs/p3/notifications/api/app.py
+        here.parents[2] / "docs" / "api" / "openapi.yaml", # notifications/api/app.py в корне
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _validate_idempotency_key(raw_key: str | None) -> str:
@@ -81,7 +97,9 @@ def _extract_create_fields(body: dict[str, Any]) -> tuple[str, str, str]:
             status_code=400,
             code="invalid_params",
             message="параметры запроса некорректны",
-            details=[ErrorDetail(field="channel", issue="канал обязателен и должен быть строкой")],
+            details=[
+                ErrorDetail(field="channel", issue="канал обязателен и должен быть строкой")
+            ],
         )
 
     type_errors: list[ErrorDetail] = []
@@ -133,8 +151,9 @@ def create_app(
     register_error_handlers(app)
 
     # Контракт docs/api/openapi.yaml — единственный источник истины
-    if OPENAPI_PATH.is_file():
-        openapi_spec = yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
+    openapi_path = _resolve_openapi_path()
+    if openapi_path is not None:
+        openapi_spec = yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
         app.openapi = lambda: openapi_spec  # type: ignore[method-assign]
 
     router = APIRouter(prefix="/api/v1")
