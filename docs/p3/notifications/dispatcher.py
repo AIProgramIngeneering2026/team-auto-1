@@ -38,11 +38,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from typing import Callable
 
 from notifications.errors import UnknownOperationError
+from notifications.job import MAX_ATTEMPTS as JOB_MAX_ATTEMPTS
 from notifications.job import Job, JobState
 from notifications.registry import Registry
 from notifications.repository import JobRepository
@@ -59,7 +61,7 @@ from notifications.tools.base import (
 logger = logging.getLogger(__name__)
 
 #: Всего попыток на один Job (requirements.md, С5).
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = JOB_MAX_ATTEMPTS
 
 #: Дольше этого (секунд) просьбе провайдера «подождите» не подчиняемся:
 #: воркер не должен засыпать на часы из-за одного ответа 429.
@@ -93,8 +95,10 @@ class RetryPolicy:
         max_retry_after: float = MAX_RETRY_AFTER,
         rng: random.Random | None = None,
     ) -> None:
-        if max_attempts < 1:
-            raise ValueError(f"max_attempts должно быть >= 1: {max_attempts}")
+        if max_attempts < 1 or max_attempts > JOB_MAX_ATTEMPTS:
+            raise ValueError(
+                f"max_attempts должно быть в диапазоне 1..{JOB_MAX_ATTEMPTS}: {max_attempts}"
+            )
         if base_delay < 0 or max_delay < 0 or jitter < 0 or max_retry_after < 0:
             raise ValueError(
                 "base_delay, max_delay, jitter и max_retry_after не могут быть отрицательными"
@@ -259,7 +263,10 @@ class Dispatcher:
             return False
         pause = error.retry_after_seconds
         pause_ok = pause is None or (
-            isinstance(pause, (int, float)) and not isinstance(pause, bool)
+            isinstance(pause, (int, float))
+            and not isinstance(pause, bool)
+            and math.isfinite(pause)
+            and pause >= 0
         )
         return (
             isinstance(error.code, str)
