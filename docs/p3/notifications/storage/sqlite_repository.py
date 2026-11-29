@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
 from notifications.errors import InvalidTransitionError, JobNotFoundError
 from notifications.job import Job, JobState
@@ -19,7 +21,13 @@ class SQLiteJobRepository(JobRepository):
     """Персистентное хранилище Job в SQLite с атомарными переходами."""
 
     def __init__(self, db_path: str | Path) -> None:
-        self._db_path = str(db_path)
+        raw_path = str(db_path)
+        if raw_path == ":memory:":
+            raise ValueError(
+                "SQLiteJobRepository требует путь к файлу БД, а не ':memory:' "
+                "(для тестов в памяти используйте InMemoryJobRepository или tmp_path)"
+            )
+        self._db_path = raw_path
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -29,7 +37,26 @@ class SQLiteJobRepository(JobRepository):
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
         return conn
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        """Атомарная транзакция записи (удобная точка расширения для п. 4 и п. 5)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+        finally:
+            conn.close()
 
     def ping(self) -> None:
         """Проверка доступности БД и наличия таблицы jobs (для /healthz)."""
@@ -40,10 +67,8 @@ class SQLiteJobRepository(JobRepository):
             conn.close()
 
     def add(self, job: Job) -> None:
-        conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with self._transaction() as conn:
                 conn.execute(
                     """
                     INSERT INTO jobs (
@@ -65,15 +90,8 @@ class SQLiteJobRepository(JobRepository):
                         job.updated_at.isoformat(),
                     ),
                 )
-                conn.execute("COMMIT")
-            except sqlite3.IntegrityError:
-                conn.execute("ROLLBACK")
-                raise ValueError(f"Job с id {job.id!r} уже существует") from None
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+        except sqlite3.IntegrityError:
+            raise ValueError(f"Job с id {job.id!r} уже существует") from None
 
     def get(self, job_id: str) -> Job:
         conn = self._connect()
@@ -89,127 +107,90 @@ class SQLiteJobRepository(JobRepository):
             conn.close()
 
     def start_sending(self, job_id: str) -> Job | None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
+
+            job = self._row_to_job(row)
             try:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE id = ?",
-                    (job_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    raise JobNotFoundError(job_id)
+                job.start_sending()  # правило перехода живёт в Job
+            except InvalidTransitionError:
+                return None
 
-                job = self._row_to_job(row)
-                try:
-                    job.start_sending()  # правило перехода живёт в Job
-                except InvalidTransitionError:
-                    conn.execute("ROLLBACK")
-                    return None
-
-                cursor = conn.execute(
-                    """
-                    UPDATE jobs
-                    SET state = ?, attempts = ?, updated_at = ?
-                    WHERE id = ? AND state = 'accepted'
-                    """,
-                    (
-                        job.state.value,
-                        job.attempts,
-                        job.updated_at.isoformat(),
-                        job.id,
-                    ),
-                )
-                if cursor.rowcount == 0:
-                    conn.execute("ROLLBACK")
-                    return None
-
-                conn.execute("COMMIT")
-                return job
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+            cursor = conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, attempts = ?, updated_at = ?
+                WHERE id = ? AND state = 'accepted'
+                """,
+                (
+                    job.state.value,
+                    job.attempts,
+                    job.updated_at.isoformat(),
+                    job.id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            return job
 
     def cancel(self, job_id: str) -> Job:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE id = ?",
-                    (job_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    raise JobNotFoundError(job_id)
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise JobNotFoundError(job_id)
 
-                job = self._row_to_job(row)
-                job.cancel()  # не из accepted -> InvalidTransitionError
+            job = self._row_to_job(row)
+            prev_state = job.state.value
+            job.cancel()  # не из accepted -> InvalidTransitionError
 
-                cursor = conn.execute(
-                    """
-                    UPDATE jobs
-                    SET state = ?, updated_at = ?
-                    WHERE id = ? AND state = 'accepted'
-                    """,
-                    (
-                        job.state.value,
-                        job.updated_at.isoformat(),
-                        job.id,
-                    ),
+            cursor = conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, updated_at = ?
+                WHERE id = ? AND state = 'accepted'
+                """,
+                (
+                    job.state.value,
+                    job.updated_at.isoformat(),
+                    job.id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise InvalidTransitionError(
+                    from_state=prev_state,
+                    to_state=JobState.CANCELLED.value,
+                    event="cancel",
                 )
-                if cursor.rowcount == 0:
-                    conn.execute("ROLLBACK")
-                    raise InvalidTransitionError(
-                        from_state=job.state.value,
-                        to_state=JobState.CANCELLED.value,
-                        event="cancel",
-                    )
-
-                conn.execute("COMMIT")
-                return job
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+            return job
 
     def save(self, job: Job) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                cursor = conn.execute(
-                    """
-                    UPDATE jobs
-                    SET state = ?, attempts = ?, error = ?,
-                        provider_message_id = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        job.state.value,
-                        job.attempts,
-                        job.error,
-                        job.provider_message_id,
-                        job.updated_at.isoformat(),
-                        job.id,
-                    ),
-                )
-                if cursor.rowcount == 0:
-                    conn.execute("ROLLBACK")
-                    raise JobNotFoundError(job.id)
-                conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+        with self._transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, attempts = ?, error = ?,
+                    provider_message_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    job.state.value,
+                    job.attempts,
+                    job.error,
+                    job.provider_message_id,
+                    job.updated_at.isoformat(),
+                    job.id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise JobNotFoundError(job.id)
 
     def find_by_state(self, state: JobState) -> list[Job]:
         conn = self._connect()
