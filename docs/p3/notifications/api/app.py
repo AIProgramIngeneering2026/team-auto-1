@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -15,6 +16,7 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from notifications.api.errors import ApiError, ErrorDetail, register_error_handlers
@@ -22,7 +24,7 @@ from notifications.api.schemas import serialize_job
 from notifications.dispatcher import Dispatcher
 from notifications.errors import IdempotencyConflictError
 from notifications.idempotency import canonical_request_hash
-from notifications.job import Job
+from notifications.job import Job, JobState
 from notifications.registry import Registry, default_registry
 from notifications.repository import JobRepository
 from notifications.storage.sqlite_repository import SQLiteJobRepository
@@ -146,8 +148,21 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Перезапуск сервиса: Job в sending -> undelivered (error = interrupted)
-        disp.recover_interrupted()
-        yield
+        await run_in_threadpool(disp.recover_interrupted)
+
+        # Подбираем Job, которые успели записаться в accepted до падения процесса
+        startup_tasks: list[asyncio.Task[Any]] = []
+        if auto_dispatch:
+            pending = await run_in_threadpool(repo.find_by_state, JobState.ACCEPTED)
+            for job in pending:
+                startup_tasks.append(
+                    asyncio.create_task(run_in_threadpool(disp.dispatch, job.id))
+                )
+        try:
+            yield
+        finally:
+            if startup_tasks:
+                await asyncio.gather(*startup_tasks, return_exceptions=True)
 
     app = FastAPI(title="Notification Service API", version="1.0.0", lifespan=lifespan)
     register_error_handlers(app)
@@ -180,8 +195,11 @@ def create_app(
         )
         # Идемпотентность (ADR-0002): ключ и хэш тела хранятся в БД вместе с Job
         try:
-            stored, created = repo.add_idempotent(
-                job, idempotency_key, canonical_request_hash(body)
+            stored, created = await run_in_threadpool(
+                repo.add_idempotent,
+                job,
+                idempotency_key,
+                canonical_request_hash(body),
             )
         except IdempotencyConflictError:
             raise ApiError(
@@ -201,19 +219,19 @@ def create_app(
 
     @router.get("/notifications/{notification_id}", status_code=200)
     async def get_notification(notification_id: str) -> JSONResponse:
-        job = repo.get(notification_id)
+        job = await run_in_threadpool(repo.get, notification_id)
         return JSONResponse(status_code=200, content=serialize_job(job))
 
     @router.post("/notifications/{notification_id}/cancel", status_code=200)
     async def cancel_notification(notification_id: str) -> JSONResponse:
-        job = disp.cancel(notification_id)
+        job = await run_in_threadpool(disp.cancel, notification_id)
         return JSONResponse(status_code=200, content=serialize_job(job))
 
     @router.get("/healthz", status_code=200)
     async def health_check() -> JSONResponse:
         try:
             if isinstance(repo, SQLiteJobRepository):
-                repo.ping()
+                await run_in_threadpool(repo.ping)
         except Exception:
             return JSONResponse(status_code=503, content={"status": "degraded"})
         return JSONResponse(status_code=200, content={"status": "ok"})
