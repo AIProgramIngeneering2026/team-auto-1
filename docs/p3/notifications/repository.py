@@ -20,7 +20,11 @@ from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 
-from notifications.errors import InvalidTransitionError, JobNotFoundError
+from notifications.errors import (
+    IdempotencyConflictError,
+    InvalidTransitionError,
+    JobNotFoundError,
+)
 from notifications.job import Job, JobState
 
 
@@ -30,6 +34,21 @@ class JobRepository(ABC):
     @abstractmethod
     def add(self, job: Job) -> None:
         """Сохранить новый Job. Повторный ``id`` — ValueError."""
+
+    @abstractmethod
+    def add_idempotent(
+        self, job: Job, idempotency_key: str, request_hash: str
+    ) -> tuple[Job, bool]:
+        """Создать Job под ключом идемпотентности (ADR-0002). Вернуть ``(job, created)``.
+
+        * ключа ещё нет — Job сохранён, результат ``(job, True)``;
+        * ключ есть и ``request_hash`` совпал — новый Job НЕ создаётся,
+          результат ``(прежний Job, False)``;
+        * ключ есть, а ``request_hash`` другой — IdempotencyConflictError.
+
+        Два одновременных запроса с одним ключом не должны создать два Job:
+        решает уникальность ключа в хранилище, а не проверка в коде.
+        """
 
     @abstractmethod
     def get(self, job_id: str) -> Job:
@@ -72,6 +91,7 @@ class InMemoryJobRepository(JobRepository):
 
     def __init__(self) -> None:
         self._jobs: dict[str, Job] = {}
+        self._keys: dict[str, tuple[str, str]] = {}  # ключ -> (id Job, request_hash)
         self._lock = threading.Lock()
 
     def add(self, job: Job) -> None:
@@ -79,6 +99,22 @@ class InMemoryJobRepository(JobRepository):
             if job.id in self._jobs:
                 raise ValueError(f"Job с id {job.id!r} уже существует")
             self._jobs[job.id] = job
+
+    def add_idempotent(
+        self, job: Job, idempotency_key: str, request_hash: str
+    ) -> tuple[Job, bool]:
+        with self._lock:
+            known = self._keys.get(idempotency_key)
+            if known is not None:
+                known_id, known_hash = known
+                if known_hash != request_hash:
+                    raise IdempotencyConflictError(idempotency_key)
+                return self._get_locked(known_id), False
+            if job.id in self._jobs:
+                raise ValueError(f"Job с id {job.id!r} уже существует")
+            self._jobs[job.id] = job
+            self._keys[idempotency_key] = (job.id, request_hash)
+            return job, True
 
     def get(self, job_id: str) -> Job:
         with self._lock:

@@ -20,6 +20,8 @@ from fastapi.responses import JSONResponse
 from notifications.api.errors import ApiError, ErrorDetail, register_error_handlers
 from notifications.api.schemas import serialize_job
 from notifications.dispatcher import Dispatcher
+from notifications.errors import IdempotencyConflictError
+from notifications.idempotency import canonical_request_hash
 from notifications.job import Job
 from notifications.registry import Registry, default_registry
 from notifications.repository import JobRepository
@@ -162,7 +164,7 @@ def create_app(
     async def create_notification(
         request: Request, background_tasks: BackgroundTasks
     ) -> JSONResponse:
-        _validate_idempotency_key(request.headers.get("Idempotency-Key"))
+        idempotency_key = _validate_idempotency_key(request.headers.get("Idempotency-Key"))
         body = await _parse_json_object(request)
         channel, recipient, text = _extract_create_fields(body)
 
@@ -176,12 +178,26 @@ def create_app(
             recipient=recipient,
             text=text,
         )
-        repo.add(job)
+        # Идемпотентность (ADR-0002): ключ и хэш тела хранятся в БД вместе с Job
+        try:
+            stored, created = repo.add_idempotent(
+                job, idempotency_key, canonical_request_hash(body)
+            )
+        except IdempotencyConflictError:
+            raise ApiError(
+                status_code=409,
+                code="idempotency_conflict",
+                message="Idempotency-Key уже использован с другим телом запроса",
+            ) from None
+
+        if not created:
+            # повтор: прежний Job (его состояние могло продвинуться), отправки нет
+            return JSONResponse(status_code=200, content=serialize_job(stored))
 
         if auto_dispatch:
-            background_tasks.add_task(disp.dispatch, job.id)
+            background_tasks.add_task(disp.dispatch, stored.id)
 
-        return JSONResponse(status_code=202, content=serialize_job(job))
+        return JSONResponse(status_code=202, content=serialize_job(stored))
 
     @router.get("/notifications/{notification_id}", status_code=200)
     async def get_notification(notification_id: str) -> JSONResponse:

@@ -86,3 +86,17 @@ class InvalidParamsError(NotificationError):
         ]
         fields = ", ".join(f"{e.field} ({e.code})" for e in self.field_errors)
         super().__init__(f"неверные параметры: {fields}")
+
+
+class IdempotencyConflictError(NotificationError):
+    """Тот же ``Idempotency-Key``, но другое тело запроса (ADR-0002).
+
+    В API это ``409 idempotency_conflict``. Job при этом не создаётся.
+    """
+
+    code = "idempotency_conflict"
+
+    def __init__(self, idempotency_key: str) -> None:
+        # сам ключ в сообщение не кладём: оно уходит в логи
+        self.idempotency_key = idempotency_key
+        super().__init__("Idempotency-Key уже использован с другим телом запроса")
