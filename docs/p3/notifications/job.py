@@ -35,6 +35,7 @@ interrupt / cancel), каждый из которых проверяет пер�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 
 from notifications.errors import InvalidTransitionError
@@ -56,6 +57,11 @@ ALLOWED_ERROR_CODES = frozenset(
         "internal_error",
     }
 )
+
+
+def _utc_now() -> datetime:
+    """Текущее время в UTC для меток created_at и updated_at (openapi.yaml)."""
+    return datetime.now(timezone.utc)
 
 
 class JobState(str, Enum):
@@ -134,8 +140,8 @@ _TRANSITIONS: dict[str, _TransitionRule] = {
 class Job:
     """Одно уведомление: содержимое + состояние жизненного цикла.
 
-    Хранение — память (выбрано для практики); сериализация в БД будет
-    следующим шагом и контракт класса не изменит.
+    Хранение — через интерфейс JobRepository (в памяти для модульных тестов
+    и в SQLite для сервиса); контракт класса от способа хранения не зависит.
     """
 
     __slots__ = (
@@ -147,6 +153,8 @@ class Job:
         "_attempts",
         "_error",
         "_provider_message_id",
+        "_created_at",
+        "_updated_at",
     )
 
     def __init__(
@@ -161,13 +169,15 @@ class Job:
         Подсунуть состояние через конструктор нельзя — иначе машина
         состояний обходилась бы без проверки переходов. Восстановить
         сохранённый Job из хранилища можно только через слой хранения
-        (``InMemoryJobStore.restore`` -> ``Job._rehydrate``), а перевести
-        в другое состояние — только методами-событиями.
+        (``InMemoryJobStore.restore`` / ``SQLiteJobRepository`` ->
+        ``Job._rehydrate``), а перевести в другое состояние — только
+        методами-событиями.
         """
         if not job_id or not channel or not recipient or not text:
             raise ValueError(
                 "job_id, channel, recipient и text обязательны и не могут быть пустыми"
             )
+        now = _utc_now()
         self._id = job_id
         self._channel = channel
         self._recipient = recipient
@@ -176,6 +186,8 @@ class Job:
         self._attempts = 0
         self._error: str | None = None
         self._provider_message_id: str | None = None
+        self._created_at: datetime = now
+        self._updated_at: datetime = now
 
     @classmethod
     def _rehydrate(
@@ -188,11 +200,14 @@ class Job:
         attempts: int = 0,
         error: str | None = None,
         provider_message_id: str | None = None,
+        created_at: datetime | None = None,
+        updated_at: datetime | None = None,
     ) -> "Job":
         """Восстановить Job из снимка хранилища. ВНУТРЕННИЙ метод.
 
-        Точка входа для слоя хранения — ``InMemoryJobStore.restore()``;
-        напрямую из вызывающего кода восстановление не вызывается.
+        Точка входа для слоя хранения — ``InMemoryJobStore.restore()`` и
+        ``SQLiteJobRepository``; напрямую из вызывающего кода восстановление
+        не вызывается.
         Снимок обязан быть физически возможной историей Job — иначе
         ValueError (защита от злодейств З3–З6 через поддельный снимок):
 
@@ -291,6 +306,12 @@ class Job:
         job._attempts = attempts
         job._error = error
         job._provider_message_id = provider_message_id
+        if created_at is not None:
+            job._created_at = created_at
+        if updated_at is not None:
+            job._updated_at = updated_at
+        elif created_at is not None:
+            job._updated_at = created_at
         return job
 
     # ------------------------------------------------------------------
@@ -332,6 +353,16 @@ class Job:
         return self._provider_message_id
 
     @property
+    def created_at(self) -> datetime:
+        """Время создания Job (UTC); требуется контрактом openapi.yaml."""
+        return self._created_at
+
+    @property
+    def updated_at(self) -> datetime:
+        """Время последнего изменения состояния Job (UTC)."""
+        return self._updated_at
+
+    @property
     def is_terminal(self) -> bool:
         return self._state in TERMINAL_STATES
 
@@ -345,7 +376,7 @@ class Job:
 
         Ищет правило события; если текущее состояние не входит в
         допустимые источники — InvalidTransitionError, состояние
-        (и attempts, и error) не меняются.
+        (и attempts, и error, и updated_at) не меняются.
         """
         rule = _TRANSITIONS[event]
         if self._state not in rule.sources:
@@ -355,6 +386,7 @@ class Job:
                 event=event,
             )
         self._state = rule.target
+        self._updated_at = _utc_now()
 
     # ------------------------------------------------------------------
     # События жизненного цикла. Каждый метод — одна стрелка диаграммы.
@@ -395,13 +427,19 @@ class Job:
     def mark_undelivered(self, error: str) -> None:
         """Попытки исчерпаны или постоянная ошибка: sending -> undelivered.
 
-        Причина обязательна: пустой error оставил бы клиента без ответа
-        «почему не доставлено» (сценарий С2/S5), поэтому молча принять
-        пустую причину нельзя.
+        Причина обязательна и должна входить в ALLOWED_ERROR_CODES: пустой
+        или произвольный код оставил бы клиента без валидного ответа
+        «почему не доставлено» (сценарий С2/С5) и сломал бы восстановление
+        Job из БД в ``_rehydrate()``.
         """
         if not error:
             raise ValueError(
                 "причина ошибки обязательна для перехода в undelivered"
+            )
+        if error not in ALLOWED_ERROR_CODES:
+            raise ValueError(
+                f"недопустимый код ошибки: {error!r}; допустимы: "
+                f"{', '.join(sorted(ALLOWED_ERROR_CODES))}"
             )
         self._apply("fail")
         self._error = error
