@@ -22,7 +22,6 @@ from fastapi.responses import JSONResponse
 from notifications.api.errors import ApiError, ErrorDetail, register_error_handlers
 from notifications.api.schemas import serialize_job
 from notifications.dispatcher import Dispatcher
-from notifications.errors import IdempotencyConflictError
 from notifications.idempotency import canonical_request_hash
 from notifications.job import Job, JobState
 from notifications.registry import Registry, default_registry
@@ -31,6 +30,7 @@ from notifications.storage.sqlite_repository import SQLiteJobRepository
 from notifications.tools.base import SendParams
 
 _MAX_IDEMPOTENCY_KEY_LEN = 128
+_MAX_STARTUP_CONCURRENCY = 4
 
 
 def _resolve_openapi_path() -> Path | None:
@@ -150,14 +150,19 @@ def create_app(
         # Перезапуск сервиса: Job в sending -> undelivered (error = interrupted)
         await run_in_threadpool(disp.recover_interrupted)
 
-        # Подбираем Job, которые успели записаться в accepted до падения процесса
+        # Подбираем Job, которые успели записаться в accepted до падения процесса,
+        # ограничивая параллелизм, чтобы не создавать конкуренцию за запись в SQLite.
         startup_tasks: list[asyncio.Task[Any]] = []
         if auto_dispatch:
+            semaphore = asyncio.Semaphore(_MAX_STARTUP_CONCURRENCY)
+
+            async def _dispatch_bounded(job_id: str) -> None:
+                async with semaphore:
+                    await run_in_threadpool(disp.dispatch, job_id)
+
             pending = await run_in_threadpool(repo.find_by_state, JobState.ACCEPTED)
             for job in pending:
-                startup_tasks.append(
-                    asyncio.create_task(run_in_threadpool(disp.dispatch, job.id))
-                )
+                startup_tasks.append(asyncio.create_task(_dispatch_bounded(job.id)))
         try:
             yield
         finally:
@@ -193,20 +198,14 @@ def create_app(
             recipient=recipient,
             text=text,
         )
-        # Идемпотентность (ADR-0002): ключ и хэш тела хранятся в БД вместе с Job
-        try:
-            stored, created = await run_in_threadpool(
-                repo.add_idempotent,
-                job,
-                idempotency_key,
-                canonical_request_hash(body),
-            )
-        except IdempotencyConflictError:
-            raise ApiError(
-                status_code=409,
-                code="idempotency_conflict",
-                message="Idempotency-Key уже использован с другим телом запроса",
-            ) from None
+        # Идемпотентность (ADR-0002): ключ и хэш тела хранятся в БД вместе с Job;
+        # IdempotencyConflictError перехватывается общим обработчиком в errors.py
+        stored, created = await run_in_threadpool(
+            repo.add_idempotent,
+            job,
+            idempotency_key,
+            canonical_request_hash(body),
+        )
 
         if not created:
             # повтор: прежний Job (его состояние могло продвинуться), отправки нет
