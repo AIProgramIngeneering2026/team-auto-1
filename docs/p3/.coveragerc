@@ -1,0 +1,18 @@
+# Настройки измерения покрытия (практика 5, п. 5.4).
+# Порог fail_under лежит здесь, а не в команде: CI запускает ту же команду
+# из README и падает, если покрытие ниже порога.
+
+[run]
+branch = True
+source_pkgs = notifications
+
+[report]
+# целевой порог из docs/testing.md; считается по строкам и ветвям вместе
+fail_under = 80
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    raise NotImplementedError
+
+[html]
+directory = htmlcov
