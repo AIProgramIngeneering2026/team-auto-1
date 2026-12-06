@@ -355,7 +355,30 @@ def test_dispatcher_dispatch_when_tool_returns_malformed_result_marks_internal_e
     assert result.attempts == 1
     assert broken_tool.calls == 1
 
+def test_dispatcher_dispatch_when_tool_returns_malformed_result_retries_before_undelivered():
+    # Arrange
+    repo = InMemoryJobRepository()
+    job = _make_job()
+    repo.add(job)
+    broken_tool = BrokenReturnTool(None)
+    delays: list[float] = []
+    dispatcher = Dispatcher(
+        registry=_make_registry(broken_tool),
+        repository=repo,
+        retry_policy=_zero_jitter_policy(max_attempts=3, base_delay=0.5),
+        sleep=delays.append,
+    )
 
+    # Act
+    result = dispatcher.dispatch(job.id)
+
+    # Assert
+    assert result.state is JobState.UNDELIVERED
+    assert result.error == "internal_error"
+    assert result.attempts == 3
+    assert broken_tool.calls == 3
+    assert delays == [0.5, 1.0]
+    
 # ---------------------------------------------------------------------------
 # Гонки, отмена, отсутствие Job и recover_interrupted
 # ---------------------------------------------------------------------------
