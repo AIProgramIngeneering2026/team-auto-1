@@ -25,7 +25,7 @@ python3 examples/demo.py      # демонстрация заданий 1 и 2
 ```
 
 Обязательные покрытия задания: обычный путь Job — `test_happy_path.py`;
-злодейства З1–З6 — `test_evil_deeds.py`; неизвестная операция —
+злодейства З1–З6 — `test_zlodeistva.py`; неизвестная операция —
 `test_registry.py`; неверные параметры — `test_tool_params.py`.
 
 ## Структура
@@ -48,7 +48,7 @@ notifications/
                           # неизвестный сценарий — ошибка конфигурации
 tests/
 ├── test_happy_path.py       # обычный путь: создание -> sending -> delivered
-├── test_evil_deeds.py        # злодейства З1–З6: каждое — отдельный тест
+├── test_zlodeistva.py        # злодейства З1–З6: каждое — отдельный тест
 ├── test_tool_params.py       # неверные параметры с указанием поля (3 Tool)
 ├── test_job_transitions.py   # каждая стрелка и каждый запрет диаграммы
 ├── test_registry.py           # выдача Tool, unknown_operation, регистрация

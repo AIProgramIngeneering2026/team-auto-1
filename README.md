@@ -23,8 +23,12 @@
 
 ## Запуск тестов
 
-После установки зависимостей командой `python -m pip install -r docs/p3/requirements.txt` запустите из корня репозитория:
+Из корня репозитория установите зависимости и запустите тесты с покрытием:
 
 ```sh
-python -m pytest docs/p3/tests
+python -m pip install -r docs/p3/requirements.txt
+cd docs/p3
+python -m pytest tests/ --cov --cov-report=term-missing
 ```
+
+Эту же команду запускает GitHub Actions. Порог покрытия строк и ветвей задан в `docs/p3/.coveragerc` и составляет 80%.
