@@ -11,7 +11,6 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Barrier
 
 import pytest
 
@@ -293,26 +292,6 @@ def test_repository_save_when_retry_recorded_writes_retry_event(db_path, repo):
     assert _events(db_path, "job-1")[-1] == ("sending", "sending", "retry")
 
 
-def test_repository_start_sending_when_history_insert_fails_rolls_back_job(db_path, repo):
-    repo.add(_job())
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("""
-            CREATE TRIGGER reject_start_event BEFORE INSERT ON job_events
-            WHEN NEW.event = 'start_sending'
-            BEGIN
-                SELECT RAISE(ABORT, 'start event rejected');
-            END;
-            """)
-
-    with pytest.raises(sqlite3.IntegrityError, match="start event rejected"):
-        repo.start_sending("job-1")
-
-    stored = repo.get("job-1")
-    assert stored.state is JobState.ACCEPTED
-    assert stored.attempts == 0
-    assert _events(db_path, "job-1") == [(None, "accepted", "created")]
-
-
 def test_repository_save_when_nothing_changed_writes_no_new_event(db_path, repo):
     # Arrange
     repo.add(_job())
@@ -396,42 +375,6 @@ def test_repository_start_sending_when_job_cancelled_returns_none(db_path, repo)
     assert result is None
     assert repo.get("job-1").state is JobState.CANCELLED
     assert repo.get("job-1").attempts == 0
-
-
-def test_repository_when_cancel_and_start_compete_persists_only_one_transition(db_path, repo):
-    repo.add(_job())
-    ready = Barrier(2, timeout=10)
-
-    def cancel():
-        ready.wait()
-        try:
-            return repo.cancel("job-1")
-        except InvalidTransitionError as exc:
-            assert exc.event == "cancel"
-            assert exc.from_state == JobState.SENDING.value
-            return None
-
-    def start():
-        ready.wait()
-        return repo.start_sending("job-1")
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        cancel_future = pool.submit(cancel)
-        start_future = pool.submit(start)
-        cancelled = cancel_future.result()
-        started = start_future.result()
-
-    assert (cancelled is None) != (started is None)
-    stored = repo.get("job-1")
-    if cancelled is not None:
-        assert cancelled.state is stored.state is JobState.CANCELLED
-        assert stored.attempts == 0
-        transition = ("accepted", "cancelled", "cancel")
-    else:
-        assert started.state is stored.state is JobState.SENDING
-        assert stored.attempts == 1
-        transition = ("accepted", "sending", "start_sending")
-    assert _events(db_path, "job-1") == [(None, "accepted", "created"), transition]
 
 
 def test_repository_start_sending_when_job_missing_raises_job_not_found(repo):

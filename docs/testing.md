@@ -7,7 +7,7 @@
 | Уровень | Целевая доля | Инструменты | Где лежат тесты |
 | --- | --- | --- | --- |
 | **Unit (модульные)** | ~70% | `pytest` | `docs/p3/tests/test_job_transitions.py`, `test_registry.py`, `test_tool_params.py`, `test_dispatcher.py`, `test_core_unit.py`, `test_zlodeistva.py`, `test_review_fixes.py` |
-| **Integration (интеграционные)** | ~25% | `pytest`, FastAPI `TestClient`, реальный SQLite (`tmp_path`) | `docs/p3/tests/test_api_integration.py`, `docs/p3/tests/test_storage_integration.py` |
+| **Integration (интеграционные)** | ~25% | `pytest`, FastAPI `TestClient`, реальный SQLite (`tmp_path`) | `docs/p3/tests/test_api_integration.py` |
 | **E2E (сквозные, опционально)** | ~5% (1 сценарий) | `TestClient` + SQLite + фоновый `Dispatcher` | Сквозной сценарий создания, доставки и проверки результата через API |
 
 ## 2. Что проверяем и что изолируем на каждом уровне
