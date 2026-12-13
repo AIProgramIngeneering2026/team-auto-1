@@ -29,6 +29,7 @@ class SendRequest:
     notification_id: str
     attempt: int  # 1..3, для логов; поведение Tool от него не зависит
     params: SendParams
+    timeout_seconds: float | None = None  # остаток общего лимита операции (если задан)
 
 
 @dataclass(frozen=True)

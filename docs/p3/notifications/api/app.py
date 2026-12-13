@@ -135,15 +135,25 @@ def _extract_create_fields(body: dict[str, Any]) -> tuple[str, str, str]:
 
     return channel, recipient, text
 
-def _build_registry(telegram_provider_url: str | None = None) -> Registry:
+
+def _build_registry(
+    telegram_provider_url: str | None = None,
+    telegram_timeout: float | None = None,
+) -> Registry:
     url = telegram_provider_url or os.environ.get("TELEGRAM_PROVIDER_URL")
     if not url:
         return default_registry()
+    if telegram_timeout is None:
+        env_timeout = os.environ.get("TELEGRAM_PROVIDER_TIMEOUT")
+        timeout = float(env_timeout) if env_timeout else 5.0
+    else:
+        timeout = telegram_timeout
     reg = Registry()
     reg.register(EmailTool(StubAdapter()))
-    reg.register(TelegramTool(HttpProviderAdapter(base_url=url)))
+    reg.register(TelegramTool(HttpProviderAdapter(base_url=url, timeout=timeout)))
     reg.register(WebhookTool(StubAdapter()))
     return reg
+
 
 def create_app(
     repository: JobRepository | None = None,
