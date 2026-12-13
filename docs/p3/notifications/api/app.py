@@ -28,6 +28,11 @@ from notifications.registry import Registry, default_registry
 from notifications.repository import JobRepository
 from notifications.storage.sqlite_repository import SQLiteJobRepository
 from notifications.tools.base import SendParams
+from notifications.tools.email import EmailTool
+from notifications.tools.http_adapter import HttpProviderAdapter
+from notifications.tools.stub_adapter import StubAdapter
+from notifications.tools.telegram import TelegramTool
+from notifications.tools.webhook import WebhookTool
 
 _MAX_IDEMPOTENCY_KEY_LEN = 128
 _MAX_STARTUP_CONCURRENCY = 4
@@ -130,6 +135,15 @@ def _extract_create_fields(body: dict[str, Any]) -> tuple[str, str, str]:
 
     return channel, recipient, text
 
+def _build_registry(telegram_provider_url: str | None = None) -> Registry:
+    url = telegram_provider_url or os.environ.get("TELEGRAM_PROVIDER_URL")
+    if not url:
+        return default_registry()
+    reg = Registry()
+    reg.register(EmailTool(StubAdapter()))
+    reg.register(TelegramTool(HttpProviderAdapter(base_url=url)))
+    reg.register(WebhookTool(StubAdapter()))
+    return reg
 
 def create_app(
     repository: JobRepository | None = None,
@@ -137,12 +151,13 @@ def create_app(
     dispatcher: Dispatcher | None = None,
     *,
     auto_dispatch: bool = True,
+    telegram_provider_url: str | None = None,
 ) -> FastAPI:
     """Собрать FastAPI-приложение с внедрёнными зависимостями ядра."""
     repo = repository or SQLiteJobRepository(
         os.environ.get("NOTIFICATIONS_DB", "notifications.db")
     )
-    reg = registry or default_registry()
+    reg = registry or _build_registry(telegram_provider_url)
     disp = dispatcher or Dispatcher(registry=reg, repository=repo)
 
     @asynccontextmanager
