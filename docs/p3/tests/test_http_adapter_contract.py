@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +39,7 @@ _NO_WAIT = RetryPolicy(base_delay=0.0, max_delay=0.0, jitter=0.0)
 @dataclass
 class _StubResponse:
     status: int = 200
+    accepted_before_error: bool = False
     headers: dict[str, str] = field(
         default_factory=lambda: {
             "Content-Type": "application/json; charset=utf-8",
@@ -54,6 +56,9 @@ class _LocalFakeTelegramServer:
 
     def __init__(self) -> None:
         self.next_response = _StubResponse()
+        self.responses: deque[_StubResponse] = deque()
+        self.deliveries: dict[str, _StubResponse] = {}
+        self._lock = threading.Lock()
         self.received: list[dict[str, Any]] = []
 
         provider = self
@@ -69,7 +74,8 @@ class _LocalFakeTelegramServer:
                         "body": json.loads(raw.decode("utf-8")) if raw else None,
                     }
                 )
-                cfg = provider.next_response
+                key = self.headers.get("Idempotency-Key")
+                cfg = provider.respond(key)
                 body = b"" if cfg.status == 204 else cfg.body
                 self.send_response(cfg.status)
                 for name, value in cfg.headers.items():
@@ -84,6 +90,20 @@ class _LocalFakeTelegramServer:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def respond(self, key: str | None) -> _StubResponse:
+        """Повтор возвращает результат уже выполненной отправки."""
+        with self._lock:
+            if not key:
+                return _StubResponse(status=400, body=b"{}")
+            if key in self.deliveries:
+                return self.deliveries[key]
+            cfg = self.responses.popleft() if self.responses else self.next_response
+            if cfg.accepted_before_error:
+                self.deliveries[key] = _StubResponse()
+            elif cfg.status == 200:
+                self.deliveries[key] = cfg
+            return cfg
 
     @property
     def base_url(self) -> str:
@@ -318,6 +338,53 @@ def test_notification_when_body_readable_but_content_type_wrong_ends_undelivered
     assert body["attempts"] == 3
     assert body["error"]["code"] == "bad_provider_response"
     assert len(fake_telegram.received) == 3
+
+
+@pytest.mark.parametrize(
+    "responses, attempts, error",
+    [
+        ([_StubResponse(status=503)], 2, None),
+        ([_StubResponse(status=503, accepted_before_error=True),
+          _StubResponse(status=403)], 2, None),
+        ([_StubResponse(status=403)], 1, "recipient_rejected"),
+        ([_StubResponse(status=503)] * 3, 3, "provider_unavailable"),
+        ([_StubResponse(status=429, headers={"Retry-After": "31"})], 1, "provider_timeout"),
+    ],
+    ids=["recovery", "accepted-before-503", "permanent", "attempt-limit", "deadline"],
+)
+def test_telegram_bounded_retries(fake_telegram, repo, responses, attempts, error):
+    fake_telegram.responses.extend(responses)
+    registry = Registry()
+    registry.register(TelegramTool(HttpProviderAdapter(fake_telegram.base_url)))
+    pauses = []
+    dispatcher = Dispatcher(
+        registry=registry, repository=repo, retry_policy=_NO_WAIT, sleep=pauses.append,
+    )
+    app = create_app(repository=repo, registry=registry, dispatcher=dispatcher)
+    with TestClient(app) as client:
+        created = client.post(
+            URL,
+            json={"channel": "telegram", "recipient": "987654321", "text": "Заказ принят"},
+            headers={"Idempotency-Key": "p6-retries"},
+        )
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        job = client.get(f"{URL}/{job_id}").json()
+
+    assert job["attempts"] == attempts
+    assert len(pauses) == attempts - 1
+    assert len(fake_telegram.received) == attempts
+    for call in fake_telegram.received:
+        assert call["headers"]["idempotency-key"] == job_id
+        assert call["body"] == {"chat_id": "987654321", "text": "Заказ принят"}
+    if error is None:
+        assert job["state"] == "delivered"
+        assert repo.get(job_id).provider_message_id == "1001"
+        assert list(fake_telegram.deliveries) == [job_id]
+    else:
+        assert job["state"] == "undelivered"
+        assert job["error"]["code"] == error
+        assert not fake_telegram.deliveries
 
 
 # ---------------------------------------------------------------------------
