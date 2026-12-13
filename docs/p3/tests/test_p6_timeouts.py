@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from notifications.api.app import create_app
+from notifications.api.app import _build_registry, create_app
 from notifications.dispatcher import Dispatcher, RetryPolicy
 from notifications.job import Job, JobState
 from notifications.registry import Registry
@@ -368,9 +368,25 @@ def test_create_app_reads_telegram_provider_timeout_from_env(
     slow_telegram.behavior = _SlowBehavior(hang=True)
     monkeypatch.setenv("TELEGRAM_PROVIDER_URL", slow_telegram.base_url)
     monkeypatch.setenv("TELEGRAM_PROVIDER_TIMEOUT", "0.08")
-    app = create_app(repository=repo, auto_dispatch=False)
 
-    # Act: проверяем, что созданный Job завершается по таймауту через клиент
+    # Проверяем, что _build_registry действительно прочитал таймаут из env
+    built_registry = _build_registry()
+    tg_tool = built_registry.get("telegram")
+    assert isinstance(tg_tool, TelegramTool)
+    assert isinstance(tg_tool._adapter, HttpProviderAdapter)
+    assert tg_tool._adapter.timeout == 0.08
+
+    # И проверяем реальную отправку через Dispatcher с max_attempts=1:
+    # если бы таймаут 0.08 не применился, попытка ждала бы дефолтные 5.0 с.
+    dispatcher = Dispatcher(
+        registry=built_registry,
+        repository=repo,
+        retry_policy=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0, jitter=0.0),
+    )
+    app = create_app(repository=repo, registry=built_registry, dispatcher=dispatcher)
+
+    # Act
+    started = time.monotonic()
     with TestClient(app) as client:
         created = client.post(
             URL,
@@ -381,7 +397,66 @@ def test_create_app_reads_telegram_provider_timeout_from_env(
             },
             headers={"Idempotency-Key": "p6-4-env-timeout"},
         )
+        job_id = created.json()["id"]
+        fetched = client.get(f"{URL}/{job_id}")
+    elapsed = time.monotonic() - started
+
+    # Assert
     assert created.status_code == 202
+    body = fetched.json()
+    assert body["state"] == "undelivered"
+    assert body["attempts"] == 1
+    assert body["error"]["code"] == "provider_timeout"
+    assert elapsed < 1.0
+
+
+def test_create_app_forwards_explicit_telegram_timeout_parameter(
+    slow_telegram: _SlowFakeTelegramServer,
+    repo: SQLiteJobRepository,
+):
+    # Arrange: передаём telegram_provider_url и telegram_timeout напрямую в create_app
+    # и проверяем _build_registry с явным аргументом
+    built = _build_registry(
+        telegram_provider_url=slow_telegram.base_url,
+        telegram_timeout=0.07,
+    )
+    tg_tool = built.get("telegram")
+    assert isinstance(tg_tool, TelegramTool)
+    assert isinstance(tg_tool._adapter, HttpProviderAdapter)
+    assert tg_tool._adapter.timeout == 0.07
+
+    # Сквозная проверка через create_app(..., telegram_timeout=0.05) при зависшем сервере:
+    # при дефолтном timeout=5.0 тест занял бы 15+ с, с 0.05 уложится с запасом
+    slow_telegram.behavior = _SlowBehavior(hang=True)
+    app = create_app(
+        repository=repo,
+        auto_dispatch=True,
+        telegram_provider_url=slow_telegram.base_url,
+        telegram_timeout=0.05,
+    )
+
+    # Act
+    started = time.monotonic()
+    with TestClient(app) as client:
+        created = client.post(
+            URL,
+            json={
+                "channel": "telegram",
+                "recipient": "987654321",
+                "text": "Проверка явного telegram_timeout",
+            },
+            headers={"Idempotency-Key": "p6-4-explicit-timeout"},
+        )
+        job_id = created.json()["id"]
+        fetched = client.get(f"{URL}/{job_id}")
+    elapsed = time.monotonic() - started
+
+    # Assert: все 3 попытки завершились по таймауту 0.05 с (включая backoff 1 с + 2 с)
+    assert created.status_code == 202
+    body = fetched.json()
+    assert body["state"] == "undelivered"
+    assert body["error"]["code"] == "provider_timeout"
+    assert elapsed < 6.0
 
 
 # ---------------------------------------------------------------------------
