@@ -67,6 +67,10 @@ MAX_ATTEMPTS = JOB_MAX_ATTEMPTS
 #: воркер не должен засыпать на часы из-за одного ответа 429.
 MAX_RETRY_AFTER = 60.0
 
+#: Общий предел ожидания операции отправки одного Job (в секундах),
+#: включая все попытки и паузы между ними (практика 6, п. 6.4).
+DEFAULT_OPERATION_TIMEOUT = 30.0
+
 _ERROR_KINDS = frozenset({"transient", "permanent"})
 
 
@@ -93,6 +97,7 @@ class RetryPolicy:
         max_delay: float = 30.0,
         jitter: float = 0.2,
         max_retry_after: float = MAX_RETRY_AFTER,
+        operation_timeout: float = DEFAULT_OPERATION_TIMEOUT,
         rng: random.Random | None = None,
     ) -> None:
         if max_attempts < 1 or max_attempts > JOB_MAX_ATTEMPTS:
@@ -103,11 +108,21 @@ class RetryPolicy:
             raise ValueError(
                 "base_delay, max_delay, jitter и max_retry_after не могут быть отрицательными"
             )
+        if (
+            not isinstance(operation_timeout, (int, float))
+            or isinstance(operation_timeout, bool)
+            or not math.isfinite(operation_timeout)
+            or operation_timeout <= 0
+        ):
+            raise ValueError(
+                f"operation_timeout должно быть конечным положительным числом: {operation_timeout}"
+            )
         self.max_attempts = max_attempts
         self.base_delay = base_delay
         self.max_delay = max_delay
         self.jitter = jitter
         self.max_retry_after = max_retry_after
+        self.operation_timeout = float(operation_timeout)
         self._rng = rng or random.Random()
 
     def accepts_pause(self, retry_after_seconds: int | float | None) -> bool:
@@ -132,11 +147,13 @@ class Dispatcher:
         repository: JobRepository,
         retry_policy: RetryPolicy | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._registry = registry
         self._repository = repository
         self._policy = retry_policy or RetryPolicy()
         self._sleep = sleep  # подменяется в тестах, чтобы не ждать по-настоящему
+        self._clock = clock  # подменяется в тестах для детерминированной проверки дедлайна
 
     # ------------------------------------------------------------ публичное
 
@@ -188,8 +205,15 @@ class Dispatcher:
 
     def _attempts_loop(self, job: Job) -> None:
         """Попытки отправки, пока Job не придёт в «доставлено» / «не доставлено»."""
+        deadline = self._clock() + self._policy.operation_timeout
         while True:
-            result = self._attempt(job)
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                job.mark_undelivered("provider_timeout")
+                self._repository.save(job)
+                return
+
+            result = self._attempt(job, timeout_seconds=remaining)
 
             if isinstance(result, Success):
                 job.mark_delivered(result.provider_message_id)
@@ -207,11 +231,25 @@ class Dispatcher:
                 self._repository.save(job)
                 return
 
-            self._sleep(self._policy.delay(job.attempts, error.retry_after_seconds))
+            wait = self._policy.delay(job.attempts, error.retry_after_seconds)
+            remaining_after_attempt = deadline - self._clock()
+            if remaining_after_attempt <= 0 or wait >= remaining_after_attempt:
+                job.mark_undelivered("provider_timeout")
+                self._repository.save(job)
+                return
+
+            self._sleep(wait)
+            if deadline - self._clock() <= 0:
+                job.mark_undelivered("provider_timeout")
+                self._repository.save(job)
+                return
+
             job.record_retry()  # sending -> sending, attempts + 1
             self._repository.save(job)
 
-    def _attempt(self, job: Job) -> ToolResult:
+    def _attempt(
+        self, job: Job, *, timeout_seconds: float | None = None
+    ) -> ToolResult:
         """Одна попытка. Никогда не бросает: любой сбой Tool превращается в Failure."""
         try:
             tool = self._registry.get(job.channel)
@@ -231,6 +269,7 @@ class Dispatcher:
             notification_id=job.id,
             attempt=job.attempts,
             params=SendParams(recipient=job.recipient, text=job.text),
+            timeout_seconds=timeout_seconds,
         )
         try:
             result = tool.send(request)

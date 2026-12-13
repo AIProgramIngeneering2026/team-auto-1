@@ -26,6 +26,9 @@
 
 from __future__ import annotations
 
+import math
+from urllib.parse import urlparse
+
 import httpx
 
 from notifications.tools.base import (
@@ -63,18 +66,38 @@ class HttpProviderAdapter(ProviderAdapter):
             raise ValueError(
                 f"base_url должен начинаться с http:// или https://, получено: {base_url!r}"
             )
-        if timeout <= 0:
+        if (
+            not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValueError(f"timeout должен быть положительным, получено: {timeout}")
 
         self._base_url = normalized
-        self._timeout = timeout
+        self._timeout = float(timeout)
         self._client = client
 
     @property
     def base_url(self) -> str:
         return self._base_url
 
+    @property
+    def timeout(self) -> float:
+        """Таймаут одной попытки обращения к внешнему сервису (в секундах)."""
+        return self._timeout
+
     def deliver(self, channel: str, request: SendRequest) -> ToolResult:
+        effective_timeout = self._resolve_timeout(request.timeout_seconds)
+        if effective_timeout is None:
+            return Failure(
+                ToolError(
+                    code="provider_timeout",
+                    kind="transient",
+                    message="истёк общий предел ожидания операции",
+                )
+            )
+
         url = f"{self._base_url}/sendMessage"
         headers = {
             "Content-Type": "application/json",
@@ -87,7 +110,9 @@ class HttpProviderAdapter(ProviderAdapter):
         }
 
         try:
-            response = self._post(url, headers=headers, payload=payload)
+            response = self._post(
+                url, headers=headers, payload=payload, timeout=effective_timeout
+            )
         except httpx.TimeoutException:
             return Failure(
                 ToolError(
@@ -119,14 +144,29 @@ class HttpProviderAdapter(ProviderAdapter):
     # Внутренние шаги: отправка, проверка контракта, разбор тела
     # ------------------------------------------------------------------
 
+    def _resolve_timeout(self, remaining_budget: float | None) -> float | None:
+        """Ограничить таймаут попытки остатком общего лимита операции."""
+        if remaining_budget is None:
+            return self._timeout
+        if remaining_budget <= 0:
+            return None
+        return min(self._timeout, float(remaining_budget))
+
     def _post(
-        self, url: str, *, headers: dict[str, str], payload: dict[str, object]
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, object],
+        timeout: float,
     ) -> httpx.Response:
         if self._client is not None:
             return self._client.post(
-                url, json=payload, headers=headers, timeout=self._timeout
+                url, json=payload, headers=headers, timeout=timeout
             )
-        with httpx.Client(timeout=self._timeout) as client:
+        hostname = urlparse(url).hostname
+        trust_env = hostname not in {"127.0.0.1", "localhost", "::1"}
+        with httpx.Client(timeout=timeout, trust_env=trust_env) as client:
             return client.post(url, json=payload, headers=headers)
 
     def _check_status(self, response: httpx.Response) -> Failure | None:
@@ -213,8 +253,10 @@ class HttpProviderAdapter(ProviderAdapter):
             return self._contract_violation("в ответе Telegram API отсутствует объект result")
 
         message_id = result.get("message_id")
-        if not isinstance(message_id, int) or isinstance(message_id, bool):
-            return self._contract_violation("в result отсутствует целочисленное поле message_id")
+        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+            return self._contract_violation(
+                "в result отсутствует положительное целочисленное поле message_id"
+            )
 
         return Success(provider_message_id=str(message_id))
 
