@@ -162,12 +162,13 @@ def create_app(
     *,
     auto_dispatch: bool = True,
     telegram_provider_url: str | None = None,
+    telegram_timeout: float | None = None,
 ) -> FastAPI:
     """Собрать FastAPI-приложение с внедрёнными зависимостями ядра."""
     repo = repository or SQLiteJobRepository(
         os.environ.get("NOTIFICATIONS_DB", "notifications.db")
     )
-    reg = registry or _build_registry(telegram_provider_url)
+    reg = registry or _build_registry(telegram_provider_url, telegram_timeout)
     disp = dispatcher or Dispatcher(registry=reg, repository=repo)
 
     @asynccontextmanager
