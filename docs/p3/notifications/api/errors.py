@@ -15,7 +15,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-
+from notifications.observability import log_event
+from notifications.api.middleware import CORRELATION_ID_HEADER
 from notifications.errors import (
     IdempotencyConflictError,
     InvalidParamsError,
@@ -143,7 +144,15 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(
-        _request: Request, _exc: Exception
+        _request: Request, exc: Exception
     ) -> JSONResponse:
-        logger.exception("непредвиденная ошибка при обработке HTTP-запроса")
+        log_event(
+            logger,
+            level=logging.ERROR,
+            operation="http_request",
+            outcome="error",
+            error_code="internal_error",
+            exception_type=type(exc).__name__,
+        )
         return error_response(500, "internal_error", "непредвиденная ошибка сервиса")
+
