@@ -57,6 +57,7 @@ from notifications.tools.base import (
     ToolError,
     ToolResult,
 )
+from notifications.observability import correlation_context, log_event
 
 logger = logging.getLogger(__name__)
 
@@ -157,36 +158,58 @@ class Dispatcher:
 
     # ------------------------------------------------------------ публичное
 
-    def dispatch(self, job_id: str) -> Job:
-        """Выполнить отправку Job до конечного состояния и вернуть его.
+    # ------------------------------------------------------------ публичное
 
-        Нет такого Job — JobNotFoundError. Job уже не «принято» (отменён,
-        взят другим воркером или завершён) — отправки нет, Job возвращается
-        как есть.
-        """
-        job = self._repository.start_sending(job_id)
-        if job is None:
-            return self._repository.get(job_id)
-        self._run(job)
-        return job
+    def dispatch(
+        self, job_id: str, *, correlation_id: str | None = None
+    ) -> Job:
+        """Выполнить отправку Job до конечного состояния и вернуть его."""
+        with correlation_context(correlation_id):
+            job = self._repository.start_sending(job_id)
+            if job is None:
+                return self._repository.get(job_id)
+            log_event(
+                logger,
+                operation="job_dispatch",
+                outcome="started",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
+            )
+            self._run(job)
+            return job
 
-    def cancel(self, job_id: str) -> Job:
-        """Отменить Job (только из «принято»).
-
-        Не из «принято» — InvalidTransitionError (в API это 409
-        ``cannot_cancel``). Гонку с ``dispatch`` решает хранилище.
-        """
-        return self._repository.cancel(job_id)
+    def cancel(
+        self, job_id: str, *, correlation_id: str | None = None
+    ) -> Job:
+        """Отменить Job (только из «принято»)."""
+        with correlation_context(correlation_id):
+            job = self._repository.cancel(job_id)
+            log_event(
+                logger,
+                operation="job_cancel",
+                outcome="cancelled",
+                job_id=job.id,
+                channel=job.channel,
+            )
+            return job
 
     def recover_interrupted(self) -> int:
-        """При старте сервиса: Job в «отправляется» -> «не доставлено», interrupted.
-
-        Возвращает число переведённых Job (requirements.md, «Жизненный цикл»).
-        """
+        """При старте сервиса: Job в «отправляется» -> «не доставлено», interrupted."""
         stuck = self._repository.find_by_state(JobState.SENDING)
         for job in stuck:
             job.interrupt()
             self._repository.save(job)
+            log_event(
+                logger,
+                level=logging.WARNING,
+                operation="job_recover",
+                outcome="undelivered",
+                error_code="interrupted",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
+            )
         return len(stuck)
 
     # ------------------------------------------------------------ внутреннее
@@ -195,13 +218,35 @@ class Dispatcher:
         """Довести Job до конечного состояния; Job не остаётся в «отправляется»."""
         try:
             self._attempts_loop(job)
-        except Exception:
-            # сбой в самом Dispatcher или хранилище: честный результат лучше,
-            # чем Job, застрявший в «отправляется» до перезапуска
-            logger.exception("сбой при отправке (notification_id=%s)", job.id)
+        except Exception as exc:
             if job.state is JobState.SENDING:
                 job.mark_undelivered("internal_error")
                 self._repository.save(job)
+            log_event(
+                logger,
+                level=logging.ERROR,
+                operation="job_dispatch",
+                outcome="undelivered",
+                error_code="internal_error",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
+                exception_type=type(exc).__name__,
+            )
+
+    def _finish_undelivered(self, job: Job, error_code: str) -> None:
+        job.mark_undelivered(error_code)
+        self._repository.save(job)
+        log_event(
+            logger,
+            level=logging.ERROR if error_code == "internal_error" else logging.WARNING,
+            operation="job_dispatch",
+            outcome="undelivered",
+            error_code=error_code,
+            job_id=job.id,
+            channel=job.channel,
+            attempt=job.attempts,
+        )
 
     def _attempts_loop(self, job: Job) -> None:
         """Попытки отправки, пока Job не придёт в «доставлено» / «не доставлено»."""
@@ -209,8 +254,7 @@ class Dispatcher:
         while True:
             remaining = deadline - self._clock()
             if remaining <= 0:
-                job.mark_undelivered("provider_timeout")
-                self._repository.save(job)
+                self._finish_undelivered(job, "provider_timeout")
                 return
 
             result = self._attempt(job, timeout_seconds=remaining)
@@ -218,30 +262,47 @@ class Dispatcher:
             if isinstance(result, Success):
                 job.mark_delivered(result.provider_message_id)
                 self._repository.save(job)
+                log_event(
+                    logger,
+                    operation="job_dispatch",
+                    outcome="delivered",
+                    job_id=job.id,
+                    channel=job.channel,
+                    attempt=job.attempts,
+                )
                 return
 
             error = result.error
             give_up = (
-                error.kind != "transient"  # постоянная ошибка: повтор бессмыслен
-                or job.attempts >= self._policy.max_attempts  # попытки исчерпаны
+                error.kind != "transient"
+                or job.attempts >= self._policy.max_attempts
                 or not self._policy.accepts_pause(error.retry_after_seconds)
             )
             if give_up:
-                job.mark_undelivered(error.code)
-                self._repository.save(job)
+                self._finish_undelivered(job, error.code)
                 return
 
             wait = self._policy.delay(job.attempts, error.retry_after_seconds)
             remaining_after_attempt = deadline - self._clock()
             if remaining_after_attempt <= 0 or wait >= remaining_after_attempt:
-                job.mark_undelivered("provider_timeout")
-                self._repository.save(job)
+                self._finish_undelivered(job, "provider_timeout")
                 return
+
+            log_event(
+                logger,
+                level=logging.WARNING,
+                operation="job_attempt",
+                outcome="retry",
+                error_code=error.code,
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
+                retry_delay_seconds=round(wait, 3),
+            )
 
             self._sleep(wait)
             if deadline - self._clock() <= 0:
-                job.mark_undelivered("provider_timeout")
-                self._repository.save(job)
+                self._finish_undelivered(job, "provider_timeout")
                 return
 
             job.record_retry()  # sending -> sending, attempts + 1
@@ -254,8 +315,15 @@ class Dispatcher:
         try:
             tool = self._registry.get(job.channel)
         except UnknownOperationError:
-            logger.error(
-                "канал %r не зарегистрирован (notification_id=%s)", job.channel, job.id
+            log_event(
+                logger,
+                level=logging.ERROR,
+                operation="job_attempt",
+                outcome="failed",
+                error_code="internal_error",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
             )
             return Failure(
                 ToolError(
@@ -273,27 +341,46 @@ class Dispatcher:
         )
         try:
             result = tool.send(request)
-        except Exception:
-            # баг в Tool: send() не должен бросать (контракт Tool, §2)
-            logger.exception(
-                "Tool %r бросил исключение (notification_id=%s, attempt=%s)",
-                job.channel, job.id, job.attempts,
+        except Exception as exc:
+            log_event(
+                logger,
+                level=logging.ERROR,
+                operation="job_attempt",
+                outcome="failed",
+                error_code="internal_error",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
+                exception_type=type(exc).__name__,
             )
             return self._tool_bug()
 
         if not isinstance(result, (Success, Failure)):
-            logger.error(
-                "Tool %r вернул не ToolResult: %s (notification_id=%s)",
-                job.channel, type(result).__name__, job.id,
+            log_event(
+                logger,
+                level=logging.ERROR,
+                operation="job_attempt",
+                outcome="failed",
+                error_code="internal_error",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
             )
             return self._tool_bug()
         if isinstance(result, Failure) and not self._is_well_formed(result.error):
-            logger.error(
-                "Tool %r вернул Failure неверной формы (notification_id=%s)",
-                job.channel, job.id,
+            log_event(
+                logger,
+                level=logging.ERROR,
+                operation="job_attempt",
+                outcome="failed",
+                error_code="internal_error",
+                job_id=job.id,
+                channel=job.channel,
+                attempt=job.attempts,
             )
             return self._tool_bug()
         return result
+
 
     @staticmethod
     def _is_well_formed(error: object) -> bool:
