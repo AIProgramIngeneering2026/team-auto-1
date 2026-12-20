@@ -38,3 +38,40 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run tests and check coverage
         run: python -m pytest tests/ --cov --cov-report=term-missing
+
+  compose-smoke:
+    name: Docker Compose clean-clone smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start app and PostgreSQL with documented command
+        run: docker compose up -d --build --wait
+      - name: Verify liveness and readiness probes
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/livez | grep -q '"ok"'
+          curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/readyz | grep -q '"ok"'
+      - name: Verify notification delivery in container
+        run: |
+          ID=$(curl --fail --silent --show-error -X POST http://127.0.0.1:8000/api/v1/notifications \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-compose-smoke-1' \
+            -d '{"channel":"email","recipient":"smoke@example.org","text":"Compose smoke"}' \
+            | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
+          for _ in 1 2 3 4 5; do
+            STATE=$(curl --fail --silent --show-error "http://127.0.0.1:8000/api/v1/notifications/${ID}" \
+              | python3 -c "import sys, json; print(json.load(sys.stdin)['state'])")
+            if [ "$STATE" = "delivered" ]; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Unexpected state: $STATE"
+          exit 1
+      - name: Run test suite inside running container
+        run: docker compose exec -T app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" python -m pytest tests/ --cov --cov-report=term-missing'
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
