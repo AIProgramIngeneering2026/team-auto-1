@@ -33,6 +33,11 @@ from notifications.tools.http_adapter import HttpProviderAdapter
 from notifications.tools.stub_adapter import StubAdapter
 from notifications.tools.telegram import TelegramTool
 from notifications.tools.webhook import WebhookTool
+import logging
+from notifications.api.middleware import CorrelationIdMiddleware
+from notifications.observability import configure_logging, get_correlation_id, log_event
+
+logger = logging.getLogger(__name__)
 
 _MAX_IDEMPOTENCY_KEY_LEN = 128
 _MAX_STARTUP_CONCURRENCY = 4
@@ -197,6 +202,9 @@ def create_app(
 
     app = FastAPI(title="Notification Service API", version="1.0.0", lifespan=lifespan)
     register_error_handlers(app)
+    configure_logging()
+    app.add_middleware(CorrelationIdMiddleware)
+
 
     # Контракт docs/api/openapi.yaml — единственный источник истины
     openapi_path = _resolve_openapi_path()
@@ -210,11 +218,13 @@ def create_app(
     async def create_notification(
         request: Request, background_tasks: BackgroundTasks
     ) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
         idempotency_key = _validate_idempotency_key(request.headers.get("Idempotency-Key"))
         body = await _parse_json_object(request)
         channel, recipient, text = _extract_create_fields(body)
 
-        # Проверка канала и параметров строго до создания Job
         tool = reg.get(channel)
         tool.ensure_valid(SendParams(recipient=recipient, text=text))
 
@@ -224,8 +234,6 @@ def create_app(
             recipient=recipient,
             text=text,
         )
-        # Идемпотентность (ADR-0002): ключ и хэш тела хранятся в БД вместе с Job;
-        # IdempotencyConflictError перехватывается общим обработчиком в errors.py
         stored, created = await run_in_threadpool(
             repo.add_idempotent,
             job,
@@ -234,23 +242,59 @@ def create_app(
         )
 
         if not created:
-            # повтор: прежний Job (его состояние могло продвинуться), отправки нет
+            log_event(
+                logger,
+                operation="create_notification",
+                outcome="idempotent_replay",
+                job_id=stored.id,
+                channel=stored.channel,
+                correlation_id=correlation_id,
+            )
             return JSONResponse(status_code=200, content=serialize_job(stored))
 
+        log_event(
+            logger,
+            operation="create_notification",
+            outcome="accepted",
+            job_id=stored.id,
+            channel=stored.channel,
+            correlation_id=correlation_id,
+        )
+
         if auto_dispatch:
-            background_tasks.add_task(disp.dispatch, stored.id)
+            background_tasks.add_task(
+                disp.dispatch, stored.id, correlation_id=correlation_id
+            )
 
         return JSONResponse(status_code=202, content=serialize_job(stored))
 
     @router.get("/notifications/{notification_id}", status_code=200)
-    async def get_notification(notification_id: str) -> JSONResponse:
+    async def get_notification(notification_id: str, request: Request) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
         job = await run_in_threadpool(repo.get, notification_id)
+        log_event(
+            logger,
+            operation="get_notification",
+            outcome=job.state.value,
+            job_id=job.id,
+            channel=job.channel,
+            error_code=job.error,
+            correlation_id=correlation_id,
+        )
         return JSONResponse(status_code=200, content=serialize_job(job))
 
     @router.post("/notifications/{notification_id}/cancel", status_code=200)
-    async def cancel_notification(notification_id: str) -> JSONResponse:
-        job = await run_in_threadpool(disp.cancel, notification_id)
+    async def cancel_notification(notification_id: str, request: Request) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
+        job = await run_in_threadpool(
+            disp.cancel, notification_id, correlation_id=correlation_id
+        )
         return JSONResponse(status_code=200, content=serialize_job(job))
+
 
     @router.get("/healthz", status_code=200)
     async def health_check() -> JSONResponse:
@@ -266,3 +310,4 @@ def create_app(
 
 
 app = create_app()
+
