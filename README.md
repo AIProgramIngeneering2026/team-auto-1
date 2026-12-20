@@ -99,3 +99,64 @@ python -m pytest tests/ --cov --cov-report=term-missing
 ```
 
 [Команды и результаты переноса Job, остановки и восстановления PostgreSQL](docs/p7/report-7.3-7.4.md)
+
+## Практика 7. Запуск через Docker Compose и разбор по журналу (п. 7.5–7.6)
+
+### Запуск из чистого клона (одной командой, без личных токенов)
+
+Пример конфигурации без секретов хранится в [.env.example](.env.example). При желании скопируйте его в `.env` (файл `.env` исключён из Git), но для стандартного локального запуска достаточно дефолтных параметров — личные токены провайдеров не требуются (используется встроенная заглушка).
+
+Из корня репозитория запустите PostgreSQL и приложение одной командой:
+
+```sh
+docker compose up -d --build --wait
+```
+
+При старте контейнер `app` дожидается готовности `db` (`pg_isready`), автоматически применяет миграции PostgreSQL (`python -m notifications.storage.postgres_migrations`) и запускает HTTP API на порту `8000` (или `APP_PORT`).
+
+### Проверка готовности и живости
+
+```sh
+curl -i http://127.0.0.1:8000/api/v1/livez
+curl -i http://127.0.0.1:8000/api/v1/readyz
+```
+
+Обе проверки должны вернуть `HTTP/1.1 200 OK` и `{"status":"ok"}`. В Windows PowerShell используйте `curl.exe -i ...`.
+
+### Запуск тестов
+
+Внутри запущенного контейнера (включая интеграционные тесты PostgreSQL, без локальной установки Python):
+
+```sh
+docker compose exec app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" python -m pytest tests/ --cov --cov-report=term-missing'
+```
+
+Или локально из директории `docs/p3` (как в CI):
+
+```sh
+python -m pytest tests/ --cov --cov-report=term-missing
+```
+
+### Остановка
+
+Остановить и удалить контейнеры (данные PostgreSQL сохранятся в volume `pgdata`):
+
+```sh
+docker compose down
+```
+
+Остановить и полностью очистить данные БД:
+
+```sh
+docker compose down -v
+```
+
+### Разбор отказа внешней зависимости по журналу (п. 7.6)
+
+Воспроизведение таймаута внешнего Telegram API на fake-сервере с выводом структурированного JSON-журнала (из `docs/p3`):
+
+```sh
+python -m pytest tests/test_p7_log_investigation.py -v -s
+```
+
+Подробный разбор (шаги, безопасный фрагмент журнала, исход Job, факты vs гипотезы и границы диагностики): [docs/p7/report-7.6.md](docs/p7/report-7.6.md).
