@@ -26,7 +26,7 @@ from notifications.idempotency import canonical_request_hash
 from notifications.job import Job, JobState
 from notifications.registry import Registry, default_registry
 from notifications.repository import JobRepository
-from notifications.storage.sqlite_repository import SQLiteJobRepository
+from notifications.storage import configured_repository
 from notifications.tools.base import SendParams
 from notifications.tools.email import EmailTool
 from notifications.tools.http_adapter import HttpProviderAdapter
@@ -170,9 +170,7 @@ def create_app(
     telegram_timeout: float | None = None,
 ) -> FastAPI:
     """Собрать FastAPI-приложение с внедрёнными зависимостями ядра."""
-    repo = repository or SQLiteJobRepository(
-        os.environ.get("NOTIFICATIONS_DB", "notifications.db")
-    )
+    repo = repository if repository is not None else configured_repository()
     reg = registry or _build_registry(telegram_provider_url, telegram_timeout)
     disp = dispatcher or Dispatcher(registry=reg, repository=repo)
 
@@ -299,11 +297,16 @@ def create_app(
     @router.get("/healthz", status_code=200)
     async def health_check() -> JSONResponse:
         try:
-            if isinstance(repo, SQLiteJobRepository):
-                await run_in_threadpool(repo.ping)
+            await asyncio.wait_for(run_in_threadpool(repo.ping), timeout=5)
         except Exception:
             return JSONResponse(status_code=503, content={"status": "degraded"})
         return JSONResponse(status_code=200, content={"status": "ok"})
+
+    router.add_api_route("/readyz", health_check, methods=["GET"], name="readiness")
+
+    @router.get("/livez")
+    async def liveness() -> JSONResponse:
+        return JSONResponse(content={"status": "ok"})
 
     app.include_router(router)
     return app
