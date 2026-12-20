@@ -1,10 +1,8 @@
 """Хранилище Job: интерфейс и реализация в памяти.
 
 Ядру нужно хранение, но по заданию оно не должно зависеть от БД, поэтому
-Dispatcher работает с интерфейсом ``JobRepository``. Сейчас достаточно
-реализации в памяти; на практике 4 появится реализация поверх PostgreSQL
-(ADR-0001: те же операции, переход «принято -> отправляется» и отмена —
-условным ``UPDATE ... WHERE status = 'accepted'``).
+Dispatcher работает с интерфейсом ``JobRepository``. Реализации для
+PostgreSQL и SQLite находятся в пакете storage.
 
 Главное требование к хранилищу — АТОМАРНОСТЬ двух операций, которые
 конкурируют за один Job в состоянии «принято»:
@@ -30,6 +28,10 @@ from notifications.job import Job, JobState
 
 class JobRepository(ABC):
     """Что ядро требует от хранилища."""
+
+    @abstractmethod
+    def ping(self) -> None:
+        """При недоступности хранилища или схемы выбросить исключение."""
 
     @abstractmethod
     def add(self, job: Job) -> None:
@@ -88,6 +90,9 @@ class JobRepository(ABC):
 
 class InMemoryJobRepository(JobRepository):
     """Хранилище в памяти. Все операции под одним замком (потокобезопасно)."""
+
+    def ping(self) -> None:
+        """Хранилище в памяти доступно, пока работает процесс."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, Job] = {}

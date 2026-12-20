@@ -406,15 +406,29 @@ paths:
                   value:
                     code: internal_error
                     message: "непредвиденная ошибка сервиса"
-  /healthz:
+  /livez:
     get:
       tags: [service]
-      operationId: healthCheck
+      operationId: liveness
       summary: Проверка живости сервиса
-      description: Используется CI и Docker Compose; на бизнес-операции не влияет.
+      description: Не обращается к БД и внешним провайдерам.
       responses:
         '200':
           description: Сервис жив.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example: {status: ok}
+  /readyz:
+    get:
+      tags: [service]
+      operationId: readiness
+      summary: Готовность к приёму заданий
+      description: Проверяет доступность хранилища и схемы с таймаутом 5 секунд.
+      responses:
+        '200':
+          description: Сервис готов принимать задания.
           content:
             application/json:
               schema:
@@ -433,6 +447,16 @@ paths:
                 деградация:
                   value:
                     status: degraded
+  /healthz:
+    get:
+      tags: [service]
+      operationId: healthCheck
+      summary: Совместимый адрес проверки готовности
+      responses:
+        '200':
+          $ref: '#/paths/~1readyz/get/responses/200'
+        '503':
+          $ref: '#/paths/~1readyz/get/responses/503'
 components:
   schemas:
     Channel:
@@ -545,7 +569,7 @@ components:
                 description: Что именно не так с полем.
     HealthStatus:
       type: object
-      description: Ответ проверки живости.
+      description: Ответ проверки живости или готовности.
       required: [status]
       properties:
         status:

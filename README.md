@@ -56,3 +56,46 @@ python -m pytest tests/test_http_adapter_contract.py tests/test_p6_content_regre
 В [контрактных тестах](docs/p3/tests/test_http_adapter_contract.py) очередь `responses` задаёт ответы по порядку, затем используется `next_response` (по умолчанию HTTP 200). Fake записывает запросы в `received`, а результаты принятых отправок хранит в `deliveries` по ключу идемпотентности.
 
 Тест `test_telegram_bounded_retries` проверяет восстановление после 503, отказ 403, три подряд ответа 503 и паузу в 31 секунду при бюджете 30 секунд. В отдельном сценарии fake принимает сообщение до возврата 503. Повтор с тем же ключом получает сохранённый результат без второй отправки.
+
+## Практика 7. PostgreSQL и состояние сервиса
+
+Команды ниже выполняются в PowerShell. Нужна существующая база PostgreSQL 16 и роль с правом создания таблиц. В примере используется локальная база `notifications`. Для пароля можно использовать файл паролей libpq (`PGPASSFILE`). Не сохраняйте данные подключения в Git.
+
+```powershell
+Set-Location docs/p3
+python -m pip install -r requirements.txt
+$env:DATABASE_URL = 'postgresql://p7@127.0.0.1:5432/notifications'
+python -m notifications.storage.postgres_migrations
+python -m uvicorn notifications.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Перед первым стартом и после обновления схемы примените миграции. Повторный запуск пропустит версии из `schema_migrations`. При старте приложение читает БД для восстановления незавершённых Job, поэтому к этому моменту БД и схема должны быть доступны. При заданном `DATABASE_URL` автоматического переключения на SQLite нет.
+
+| Проверка | Правило |
+|---|---|
+| `GET /api/v1/livez` | HTTP 200, если приложение отвечает. БД и провайдеры не опрашиваются. |
+| `GET /api/v1/readyz` | HTTP 200 при успешной проверке хранилища. Для PostgreSQL проверяются соединение, доступ к таблицам `jobs` и `job_events` и отсутствие режима только для чтения. При ошибке или таймауте 5 с возвращается HTTP 503. |
+| `GET /api/v1/healthz` | Сохранён как второй адрес readiness для существующих клиентов. |
+
+В другом терминале выполните `curl.exe -i http://127.0.0.1:8000/api/v1/readyz`. Успешный ответ содержит `{"status":"ok"}`, отказ — `{"status":"degraded"}`. Каждая проверка PostgreSQL открывает новое соединение. После восстановления БД перезапускать сервис не требуется.
+
+### Перенос из SQLite
+
+Для прежнего режима SQLite уберите `DATABASE_URL`. Путь задаётся через `NOTIFICATIONS_DB` (по умолчанию `notifications.db`). Для переноса остановите приложение, проверьте, что к исходному файлу применены обе SQLite-миграции, и подготовьте PostgreSQL командами выше. До запуска Uvicorn с заданным `DATABASE_URL` выполните из `docs/p3`:
+
+```powershell
+python -m notifications.storage.import_sqlite --source notifications.db
+```
+
+Команда открывает SQLite только для чтения и переносит все Job с историей в одной транзакции. Совпадающие записи пропускаются. Конфликт ID, ключа идемпотентности или истории откатывает весь импорт. После запуска проверьте перенесённую Job по `GET /api/v1/notifications/{id}`.
+
+### Интеграционные тесты
+
+Задайте `TEST_DATABASE_URL` для отдельной тестовой базы. Роли нужно право создавать схемы. Каждый тест удаляет только свою временную схему. Без этой переменной тесты PostgreSQL пропускаются. В GitHub Actions используется PostgreSQL 16.
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://p7@127.0.0.1:5432/notifications_test'
+python -m pytest tests/ --cov --cov-report=term-missing
+```
+
+[Команды и результаты переноса Job, остановки и восстановления PostgreSQL](docs/p7/report-7.3-7.4.md)
