@@ -19,14 +19,34 @@ from fastapi import APIRouter, BackgroundTasks, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from notifications.analysis import (
+    DEFAULT_AGENT_TIMEOUT,
+    AnalysisAgentTool,
+    AnalysisService,
+    DecisionChoice,
+    InMemoryProposalRepository,
+    MockAnalysisAgentTool,
+    PostgresProposalRepository,
+    ProposalRepository,
+    SQLiteProposalRepository,
+)
 from notifications.api.errors import ApiError, ErrorDetail, register_error_handlers
-from notifications.api.schemas import serialize_job
+from notifications.api.schemas import (
+    serialize_decision,
+    serialize_job,
+    serialize_job_analysis,
+    serialize_proposal,
+)
 from notifications.dispatcher import Dispatcher
 from notifications.idempotency import canonical_request_hash
 from notifications.job import Job, JobState
 from notifications.registry import Registry, default_registry
 from notifications.repository import JobRepository
-from notifications.storage import configured_repository
+from notifications.storage import (
+    PostgresJobRepository,
+    SQLiteJobRepository,
+    configured_repository,
+)
 from notifications.tools.base import SendParams
 from notifications.tools.email import EmailTool
 from notifications.tools.http_adapter import HttpProviderAdapter
@@ -160,6 +180,52 @@ def _build_registry(
     return reg
 
 
+def _extract_decision_fields(body: dict[str, Any]) -> tuple[DecisionChoice, str]:
+    errors: list[ErrorDetail] = []
+    raw_decision = body.get("decision")
+    raw_comment = body.get("comment")
+
+    choice: DecisionChoice | None = None
+    if not isinstance(raw_decision, str) or raw_decision not in ("accept", "reject"):
+        errors.append(
+            ErrorDetail(
+                field="decision",
+                issue="выбор оператора должен быть 'accept' или 'reject'",
+            )
+        )
+    else:
+        choice = DecisionChoice(raw_decision)
+
+    comment = ""
+    if not isinstance(raw_comment, str) or not raw_comment.strip():
+        errors.append(
+            ErrorDetail(
+                field="comment",
+                issue="комментарий оператора не может быть пустым",
+            )
+        )
+    else:
+        comment = raw_comment.strip()
+
+    if errors or choice is None:
+        raise ApiError(
+            status_code=400,
+            code="invalid_params",
+            message="параметры запроса некорректны",
+            details=errors,
+        )
+
+    return choice, comment
+
+
+def _default_proposal_repository(job_repo: JobRepository) -> ProposalRepository:
+    if isinstance(job_repo, SQLiteJobRepository):
+        return SQLiteProposalRepository(job_repo._db_path)
+    if isinstance(job_repo, PostgresJobRepository):
+        return PostgresProposalRepository(job_repo._url)
+    return InMemoryProposalRepository()
+
+
 def create_app(
     repository: JobRepository | None = None,
     registry: Registry | None = None,
@@ -168,11 +234,26 @@ def create_app(
     auto_dispatch: bool = True,
     telegram_provider_url: str | None = None,
     telegram_timeout: float | None = None,
+    proposal_repository: ProposalRepository | None = None,
+    analysis_agent: AnalysisAgentTool | None = None,
+    agent_timeout: float = DEFAULT_AGENT_TIMEOUT,
 ) -> FastAPI:
     """Собрать FastAPI-приложение с внедрёнными зависимостями ядра."""
     repo = repository if repository is not None else configured_repository()
     reg = registry or _build_registry(telegram_provider_url, telegram_timeout)
     disp = dispatcher or Dispatcher(registry=reg, repository=repo)
+    prop_repo = (
+        proposal_repository
+        if proposal_repository is not None
+        else _default_proposal_repository(repo)
+    )
+    agent = analysis_agent if analysis_agent is not None else MockAnalysisAgentTool()
+    analysis_service = AnalysisService(
+        job_repository=repo,
+        proposal_repository=prop_repo,
+        agent=agent,
+        agent_timeout=agent_timeout,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -292,6 +373,61 @@ def create_app(
             disp.cancel, notification_id, correlation_id=correlation_id
         )
         return JSONResponse(status_code=200, content=serialize_job(job))
+
+    @router.post("/notifications/{notification_id}/analysis", status_code=201)
+    async def request_notification_analysis(
+        notification_id: str, request: Request
+    ) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
+        proposal, created = await run_in_threadpool(
+            analysis_service.request_analysis,
+            notification_id,
+            correlation_id=correlation_id,
+        )
+        return JSONResponse(
+            status_code=201 if created else 200,
+            content=serialize_proposal(proposal),
+        )
+
+    @router.get("/notifications/{notification_id}/analysis", status_code=200)
+    async def get_notification_analysis(
+        notification_id: str, request: Request
+    ) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
+        proposal, decision = await run_in_threadpool(
+            analysis_service.get_analysis,
+            notification_id,
+            correlation_id=correlation_id,
+        )
+        return JSONResponse(
+            status_code=200,
+            content=serialize_job_analysis(notification_id, proposal, decision),
+        )
+
+    @router.post("/proposals/{proposal_id}/decision", status_code=201)
+    async def record_proposal_decision(
+        proposal_id: str, request: Request
+    ) -> JSONResponse:
+        correlation_id = (
+            getattr(request.state, "correlation_id", None) or get_correlation_id()
+        )
+        body = await _parse_json_object(request)
+        choice, comment = _extract_decision_fields(body)
+        decision, created = await run_in_threadpool(
+            analysis_service.record_decision,
+            proposal_id,
+            choice,
+            comment,
+            correlation_id=correlation_id,
+        )
+        return JSONResponse(
+            status_code=201 if created else 200,
+            content=serialize_decision(decision),
+        )
 
 
     @router.get("/healthz", status_code=200)

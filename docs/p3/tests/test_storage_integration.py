@@ -24,7 +24,11 @@ from notifications.job import Job, JobState
 from notifications.storage.migrations import apply_migrations
 from notifications.storage.sqlite_repository import SQLiteJobRepository
 
-MIGRATIONS = ["001_create_jobs.sql", "002_idempotency_and_history.sql"]
+MIGRATIONS = [
+    "001_create_jobs.sql",
+    "002_idempotency_and_history.sql",
+    "003_proposals_and_decisions.sql",
+]
 BODY = {"channel": "email", "recipient": "user@example.com", "text": "Привет"}
 
 
