@@ -100,3 +100,63 @@ class IdempotencyConflictError(NotificationError):
         # сам ключ в сообщение не кладём: оно уходит в логи
         self.idempotency_key = idempotency_key
         super().__init__("Idempotency-Key уже использован с другим телом запроса")
+
+
+class JobNotCompletedError(NotificationError):
+    """Анализ запрошен для незавершённого Job (accepted / sending).
+
+    В API это ``409 job_not_completed``. Агент при этом не вызывается.
+    """
+
+    code = "job_not_completed"
+
+    def __init__(self, job_id: str, state: str) -> None:
+        self.job_id = job_id
+        self.state = state
+        super().__init__(
+            f"анализ доступен только для завершённого уведомления (текущее состояние: {state})"
+        )
+
+
+class ProposalNotFoundError(NotificationError):
+    """Предложение агента с таким id не найдено (в API это 404 proposal_not_found)."""
+
+    code = "proposal_not_found"
+
+    def __init__(self, proposal_id: str) -> None:
+        self.proposal_id = proposal_id
+        super().__init__(f"предложение не найдено: {proposal_id!r}")
+
+
+class DecisionConflictError(NotificationError):
+    """Попытка изменить уже сохранённое решение или комментарий оператора.
+
+    В API это ``409 decision_conflict``.
+    """
+
+    code = "decision_conflict"
+
+    def __init__(self, proposal_id: str) -> None:
+        self.proposal_id = proposal_id
+        super().__init__(
+            "решение для этого предложения уже записано с другим выбором или комментарием"
+        )
+
+
+class AgentTimeoutError(NotificationError):
+    """Агент анализа не ответил за отведённый таймаут (в API это 504 agent_timeout)."""
+
+    code = "agent_timeout"
+
+    def __init__(self, message: str = "агент анализа не ответил за отведённый таймаут") -> None:
+        super().__init__(message)
+
+
+class InvalidAgentResponseError(NotificationError):
+    """Ответ агента нарушил контракт предложения (в API это 502 invalid_agent_response)."""
+
+    code = "invalid_agent_response"
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(f"некорректный ответ агента анализа: {detail}")

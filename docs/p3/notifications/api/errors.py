@@ -18,10 +18,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from notifications.observability import log_event
 from notifications.api.middleware import CORRELATION_ID_HEADER
 from notifications.errors import (
+    AgentTimeoutError,
+    DecisionConflictError,
     IdempotencyConflictError,
+    InvalidAgentResponseError,
     InvalidParamsError,
     InvalidTransitionError,
+    JobNotCompletedError,
     JobNotFoundError,
+    ProposalNotFoundError,
     UnknownOperationError,
 )
 
@@ -109,6 +114,36 @@ def register_error_handlers(app: FastAPI) -> None:
         _request: Request, exc: IdempotencyConflictError
     ) -> JSONResponse:
         return error_response(409, "idempotency_conflict", exc.message)
+
+    @app.exception_handler(JobNotCompletedError)
+    async def handle_job_not_completed(
+        _request: Request, exc: JobNotCompletedError
+    ) -> JSONResponse:
+        return error_response(409, "job_not_completed", exc.message)
+
+    @app.exception_handler(ProposalNotFoundError)
+    async def handle_proposal_not_found(
+        _request: Request, _exc: ProposalNotFoundError
+    ) -> JSONResponse:
+        return error_response(404, "proposal_not_found", "предложение не найдено")
+
+    @app.exception_handler(DecisionConflictError)
+    async def handle_decision_conflict(
+        _request: Request, exc: DecisionConflictError
+    ) -> JSONResponse:
+        return error_response(409, "decision_conflict", exc.message)
+
+    @app.exception_handler(AgentTimeoutError)
+    async def handle_agent_timeout(
+        _request: Request, exc: AgentTimeoutError
+    ) -> JSONResponse:
+        return error_response(504, "agent_timeout", exc.message)
+
+    @app.exception_handler(InvalidAgentResponseError)
+    async def handle_invalid_agent_response(
+        _request: Request, exc: InvalidAgentResponseError
+    ) -> JSONResponse:
+        return error_response(502, "invalid_agent_response", exc.message)
 
     @app.exception_handler(InvalidTransitionError)
     async def handle_invalid_transition(

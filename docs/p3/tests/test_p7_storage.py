@@ -74,15 +74,19 @@ def test_schema_and_migration_rollback(pg_url, tmp_path):
     client = TestClient(create_app(repository=PostgresJobRepository(pg_url)))
     assert client.get("/api/v1/readyz").status_code == 503
     assert client.get("/api/v1/livez").status_code == 200
-    assert migrate(pg_url) == ["001_create_jobs.sql", "002_idempotency_and_history.sql"]
+    assert migrate(pg_url) == [
+        "001_create_jobs.sql",
+        "002_idempotency_and_history.sql",
+        "003_proposals_and_decisions.sql",
+    ]
     assert migrate(pg_url) == []
     assert client.get("/api/v1/readyz").status_code == 200
-    (tmp_path / "003.sql").write_text("CREATE TABLE probe (n int); SELECT 1/0;")
+    (tmp_path / "004.sql").write_text("CREATE TABLE probe (n int); SELECT 1/0;")
     with pytest.raises(psycopg.errors.DivisionByZero):
         migrate(pg_url, tmp_path)
     with psycopg.connect(pg_url) as conn:
         assert conn.execute("SELECT to_regclass('probe')").fetchone() == (None,)
-        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone() == (3,)
 
 
 def test_read_only_postgres_is_not_ready(pg_url):

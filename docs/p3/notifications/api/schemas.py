@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from notifications.analysis.models import OperatorDecision, Proposal
 from notifications.job import Job, JobState
 
 #: Человекочитаемые сообщения для FailureReason (docs/api/openapi.yaml).
@@ -36,3 +37,42 @@ def serialize_job(job: Job) -> dict[str, Any]:
             "message": FAILURE_MESSAGES.get(job.error, "ошибка доставки"),
         }
     return payload
+
+
+def serialize_proposal(proposal: Proposal) -> dict[str, Any]:
+    """Преобразовать Proposal в словарь, соответствующий схеме Proposal."""
+    return {
+        "id": proposal.id,
+        "job_id": proposal.job_id,
+        "attempt": proposal.attempt,
+        "status": proposal.status.value,
+        "action": proposal.action.value,
+        "reason": proposal.reason,
+        "evidence": [item.to_dict() for item in proposal.evidence],
+        "confidence": proposal.confidence,
+        "created_at": proposal.created_at.isoformat(),
+    }
+
+
+def serialize_decision(decision: OperatorDecision) -> dict[str, Any]:
+    """Преобразовать OperatorDecision в словарь, соответствующий схеме OperatorDecision."""
+    return {
+        "proposal_id": decision.proposal_id,
+        "job_id": decision.job_id,
+        "decision": decision.decision.value,
+        "comment": decision.comment,
+        "decided_at": decision.decided_at.isoformat(),
+    }
+
+
+def serialize_job_analysis(
+    job_id: str,
+    proposal: Proposal | None,
+    decision: OperatorDecision | None,
+) -> dict[str, Any]:
+    """Преобразовать анализ Job в словарь, соответствующий схеме JobAnalysisResponse."""
+    return {
+        "job_id": job_id,
+        "proposal": serialize_proposal(proposal) if proposal is not None else None,
+        "decision": serialize_decision(decision) if decision is not None else None,
+    }
