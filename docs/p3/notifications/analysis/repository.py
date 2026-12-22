@@ -65,6 +65,12 @@ class ProposalRepository(ABC):
         """Вернуть актуальное предложение для Job (по наибольшему attempt) или None."""
 
     @abstractmethod
+    def get_latest_with_decision(
+        self, job_id: str
+    ) -> tuple[Proposal | None, OperatorDecision | None]:
+        """Атомарно вернуть актуальное предложение и его решение одной транзакцией/блокировкой."""
+
+    @abstractmethod
     def save_proposal_idempotent(self, proposal: Proposal) -> tuple[Proposal, bool]:
         """Сохранить предложение для ``(job_id, attempt)``.
 
@@ -120,6 +126,16 @@ class InMemoryProposalRepository(ProposalRepository):
             if not matches:
                 return None
             return max(matches, key=lambda p: (p.attempt, p.created_at))
+
+    def get_latest_with_decision(
+        self, job_id: str
+    ) -> tuple[Proposal | None, OperatorDecision | None]:
+        with self._lock:
+            matches = [p for p in self._proposals.values() if p.job_id == job_id]
+            if not matches:
+                return None, None
+            latest = max(matches, key=lambda p: (p.attempt, p.created_at))
+            return latest, self._decisions.get(latest.id)
 
     def save_proposal_idempotent(self, proposal: Proposal) -> tuple[Proposal, bool]:
         with self._lock:
@@ -224,6 +240,43 @@ class SQLiteProposalRepository(ProposalRepository):
                 (job_id,),
             ).fetchone()
             return self._row_to_proposal(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_latest_with_decision(
+        self, job_id: str
+    ) -> tuple[Proposal | None, OperatorDecision | None]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    p.id, p.job_id, p.attempt, p.status, p.action,
+                    p.reason, p.evidence_json, p.confidence, p.created_at,
+                    d.decision AS d_decision, d.comment AS d_comment, d.decided_at AS d_decided_at
+                FROM job_proposals p
+                LEFT JOIN proposal_decisions d ON d.proposal_id = p.id
+                WHERE p.job_id = ?
+                ORDER BY p.attempt DESC, p.created_at DESC
+                LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None, None
+            proposal = self._row_to_proposal(row)
+            decision = (
+                OperatorDecision(
+                    proposal_id=proposal.id,
+                    job_id=proposal.job_id,
+                    decision=DecisionChoice(row["d_decision"]),
+                    comment=row["d_comment"],
+                    decided_at=datetime.fromisoformat(row["d_decided_at"]),
+                )
+                if row["d_decision"] is not None
+                else None
+            )
+            return proposal, decision
         finally:
             conn.close()
 
@@ -379,6 +432,40 @@ class PostgresProposalRepository(ProposalRepository):
                 (job_id,),
             ).fetchone()
             return self._row_to_proposal(row) if row is not None else None
+
+    def get_latest_with_decision(
+        self, job_id: str
+    ) -> tuple[Proposal | None, OperatorDecision | None]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    p.id, p.job_id, p.attempt, p.status, p.action,
+                    p.reason, p.evidence_json, p.confidence, p.created_at,
+                    d.decision AS d_decision, d.comment AS d_comment, d.decided_at AS d_decided_at
+                FROM job_proposals p
+                LEFT JOIN proposal_decisions d ON d.proposal_id = p.id
+                WHERE p.job_id = %s
+                ORDER BY p.attempt DESC, p.created_at DESC
+                LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None, None
+            proposal = self._row_to_proposal(row)
+            decision = (
+                OperatorDecision(
+                    proposal_id=proposal.id,
+                    job_id=proposal.job_id,
+                    decision=DecisionChoice(row["d_decision"]),
+                    comment=row["d_comment"],
+                    decided_at=row["d_decided_at"].astimezone(timezone.utc),
+                )
+                if row["d_decision"] is not None
+                else None
+            )
+            return proposal, decision
 
     def save_proposal_idempotent(self, proposal: Proposal) -> tuple[Proposal, bool]:
         with self._connect() as conn:

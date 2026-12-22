@@ -568,6 +568,84 @@ def test_in_memory_proposal_repository_roundtrip():
         assert state["decision"]["comment"] == "Проверено вручную"
 
 
+def test_service_and_db_reject_blank_comment_directly(db_path: Path):
+    import sqlite3
+    from notifications.analysis import AnalysisService, SQLiteProposalRepository
+    from notifications.errors import InvalidParamsError
+
+    repo = SQLiteJobRepository(db_path)
+    prop_repo = SQLiteProposalRepository(db_path)
+    job = Job("job-blank-1", "email", "u@example.org", "hello")
+    job.start_sending()
+    job.mark_delivered("msg-1")
+    repo.add(job)
+
+    service = AnalysisService(repo, prop_repo, MockAnalysisAgentTool())
+    proposal, _ = service.request_analysis(job.id)
+
+    # Инвариант в доменном сервисе
+    with pytest.raises(InvalidParamsError) as exc_info:
+        service.record_decision(proposal.id, DecisionChoice.ACCEPT, "   ")
+    assert exc_info.value.field == "comment"
+
+    # Инвариант в самой схеме БД (CHECK constraint)
+    with sqlite3.connect(db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO proposal_decisions (proposal_id, decision, comment, decided_at) "
+                "VALUES (?, 'accept', '   ', '2026-12-22T00:00:00+00:00')",
+                (proposal.id,),
+            )
+
+
+def test_agent_raising_invalid_response_directly_is_logged_with_reason(db_path: Path):
+    import io
+    import json
+    import logging
+    from notifications.errors import InvalidAgentResponseError
+    from notifications.observability import JsonFormatter
+
+    class _RaisingInvalidAgent(AnalysisAgentTool):
+        def analyze(self, context: AnalysisContext, *, timeout_seconds: float = 5.0):
+            raise InvalidAgentResponseError("модель вернула невалидный JSON")
+
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    handler.setFormatter(JsonFormatter())
+    pkg_logger = logging.getLogger("notifications")
+    prev_level = pkg_logger.level
+    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.addHandler(handler)
+    try:
+        repo = SQLiteJobRepository(db_path)
+        reg, _ = _make_email_registry("timeout")
+        disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
+        app = create_app(
+            repository=repo,
+            registry=reg,
+            dispatcher=disp,
+            analysis_agent=_RaisingInvalidAgent(),
+        )
+        with TestClient(app) as client:
+            job_id = _create_finished_job(client, key="p8-raise-invalid-log")
+            resp = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
+            assert resp.status_code == 502
+            assert resp.json()["code"] == "invalid_agent_response"
+    finally:
+        pkg_logger.removeHandler(handler)
+        pkg_logger.setLevel(prev_level)
+
+    events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+    rejected = [
+        e
+        for e in events
+        if e.get("operation") == "job_analysis"
+        and e.get("error_code") == "invalid_agent_response"
+    ]
+    assert len(rejected) == 1
+    assert rejected[0]["validation_reason"] == "модель вернула невалидный JSON"
+
+
 def test_postgres_migration_003_and_persistence_across_restart(tmp_path: Path):
     """Проверка миграции 003 и сохранения предложения/решения в PostgreSQL (если задан TEST_DATABASE_URL)."""
     base = os.getenv("TEST_DATABASE_URL")

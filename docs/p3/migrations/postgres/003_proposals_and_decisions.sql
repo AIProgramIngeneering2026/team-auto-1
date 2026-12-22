@@ -9,7 +9,7 @@ CREATE TABLE job_proposals (
     action TEXT NOT NULL CHECK (action IN (
         'check_delivery', 'retry_manually', 'verify_recipient', 'escalate_provider', 'no_action'
     )),
-    reason TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
     evidence_json TEXT NOT NULL,
     confidence DOUBLE PRECISION NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
     created_at TIMESTAMPTZ NOT NULL,
@@ -21,6 +21,6 @@ CREATE INDEX idx_job_proposals_job ON job_proposals (job_id, attempt);
 CREATE TABLE proposal_decisions (
     proposal_id TEXT PRIMARY KEY REFERENCES job_proposals (id),
     decision TEXT NOT NULL CHECK (decision IN ('accept', 'reject')),
-    comment TEXT NOT NULL,
+    comment TEXT NOT NULL CHECK (length(trim(comment)) > 0),
     decided_at TIMESTAMPTZ NOT NULL
 );

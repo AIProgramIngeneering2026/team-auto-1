@@ -30,10 +30,12 @@ from notifications.analysis.validator import validate_agent_response
 from notifications.errors import (
     AgentTimeoutError,
     InvalidAgentResponseError,
+    InvalidParamsError,
     JobNotCompletedError,
 )
 from notifications.observability import log_event
 from notifications.repository import JobRepository
+from notifications.tools.base import FieldError
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +92,8 @@ class AnalysisService:
             return existing, False
 
         context = AnalysisContext.from_job(job)
-        raw_response = self._invoke_agent(job.id, job.channel, context, correlation_id)
-
         try:
+            raw_response = self._invoke_agent(job.id, job.channel, context, correlation_id)
             validated = validate_agent_response(raw_response, context)
         except InvalidAgentResponseError as exc:
             log_event(
@@ -135,12 +136,9 @@ class AnalysisService:
     def get_analysis(
         self, job_id: str, *, correlation_id: str | None = None
     ) -> tuple[Proposal | None, OperatorDecision | None]:
-        """Прочитать предложение и решение оператора без запуска анализа."""
+        """Прочитать предложение и решение оператора одной согласованной операцией."""
         job = self._jobs.get(job_id)  # JobNotFoundError -> 404
-        proposal = self._proposals.get_latest_by_job(job.id)
-        decision = (
-            self._proposals.get_decision(proposal.id) if proposal is not None else None
-        )
+        proposal, decision = self._proposals.get_latest_with_decision(job.id)
         log_event(
             logger,
             operation="get_job_analysis",
@@ -160,6 +158,16 @@ class AnalysisService:
         correlation_id: str | None = None,
     ) -> tuple[OperatorDecision, bool]:
         """Зафиксировать окончательное решение оператора. Возвращает ``(decision, created)``."""
+        if not isinstance(comment, str) or not comment.strip():
+            raise InvalidParamsError(
+                [
+                    FieldError(
+                        field="comment",
+                        code="required",
+                        message="комментарий оператора не может быть пустым",
+                    )
+                ]
+            )
         normalized_comment = comment.strip()
         decision, created = self._proposals.save_decision(
             proposal_id, choice, normalized_comment
@@ -203,17 +211,6 @@ class AnalysisService:
         except InvalidAgentResponseError:
             raise
         except Exception as exc:
-            log_event(
-                logger,
-                level=logging.ERROR,
-                operation="job_analysis",
-                outcome="failed",
-                error_code="invalid_agent_response",
-                job_id=job_id,
-                channel=channel,
-                exception_type=type(exc).__name__,
-                correlation_id=correlation_id,
-            )
             raise InvalidAgentResponseError(
                 f"агент завершился с исключением {type(exc).__name__}"
             ) from None
