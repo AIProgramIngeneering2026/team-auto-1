@@ -1,21 +1,18 @@
-"""Тесты mock-агента, валидации ответа, решений оператора и миграции 003 (п. 8.3–8.4)."""
+"""Тесты mock-агента, решений оператора, миграции 003 и отказов (п. 8.3–8.5)."""
 
 from __future__ import annotations
 
 import math
-import os
 import shutil
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 from uuid import uuid4
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from psycopg import sql
 
 from notifications.analysis import (
     ALLOWED_CONTEXT_FIELDS,
@@ -38,7 +35,7 @@ from notifications.storage.postgres_migrations import (
     MIGRATIONS_DIR as PG_MIGRATIONS_DIR,
 )
 from notifications.storage.postgres_migrations import apply_migrations as apply_pg_migrations
-from notifications.tools.base import ProviderAdapter, SendRequest, Success, ToolResult
+from notifications.tools.base import ProviderAdapter, SendRequest, ToolResult
 from notifications.tools.email import EmailTool
 from notifications.tools.stub_adapter import StubAdapter
 
@@ -194,6 +191,62 @@ def test_mock_agent_returns_valid_proposal_for_terminal_outcomes(
     assert len(body["evidence"]) >= 1
 
 
+@pytest.mark.parametrize(
+    "scenario,state,error,choice,status,comment",
+    [
+        ("ok", "delivered", None, "reject", "rejected", "Нужна дополнительная сверка"),
+        ("timeout", "undelivered", "provider_timeout", "accept", "accepted", "Сверю доставку"),
+    ],
+)
+def test_analysis_and_decision_preserve_delivery_result(
+    db_path, scenario, state, error, choice, status, comment
+):
+    repo = SQLiteJobRepository(db_path)
+    reg, counter = _make_email_registry(scenario)
+    disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
+    with TestClient(create_app(repository=repo, registry=reg, dispatcher=disp)) as client:
+        job_id = _create_finished_job(client, key=f"p8-{scenario}-{choice}")
+        url = f"{NOTIFICATIONS_URL}/{job_id}"
+        before = client.get(url).json()
+        assert before["state"] == state
+        assert before.get("error", {}).get("code") == error
+        calls = counter.calls
+        assert calls == before["attempts"] == (1 if scenario == "ok" else 3)
+        # В ответе старого клиента отсутствует результат провайдера, сверяем его в БД.
+        result = repo.get(job_id).provider_message_id
+        assert bool(result) == (state == "delivered")
+
+        def assert_unchanged():
+            assert client.get(url).json() == before
+            stored = repo.get(job_id)
+            assert (stored.state.value, stored.provider_message_id, stored.error) == (state, result, error)
+            assert counter.calls == calls
+
+        analysis = client.post(f"{url}/analysis")
+        assert analysis.status_code == 201
+        proposal = analysis.json()
+        assert proposal["attempt"] == before["attempts"]
+        assert proposal["status"] == "pending_decision"
+        assert {"field": "state", "value": state} in proposal["evidence"]
+        assert client.get(f"{url}/analysis").json() == {
+            "job_id": job_id, "proposal": proposal, "decision": None,
+        }
+        assert_unchanged()
+
+        decision = client.post(
+            f"{PROPOSALS_URL}/{proposal['id']}/decision",
+            json={"decision": choice, "comment": comment},
+        )
+        assert decision.status_code == 201
+        assert decision.json()["decision"] == choice and decision.json()["comment"] == comment
+        assert client.get(f"{url}/analysis").json() == {
+            "job_id": job_id,
+            "proposal": {**proposal, "status": status},
+            "decision": decision.json(),
+        }
+        assert_unchanged()
+
+
 def test_mock_agent_returns_no_action_for_cancelled_job(db_path: Path):
     repo = SQLiteJobRepository(db_path)
     reg, _ = _make_email_registry("ok")
@@ -210,7 +263,17 @@ def test_mock_agent_returns_no_action_for_cancelled_job(db_path: Path):
     assert resp.json()["attempt"] == 0
 
 
-def test_analysis_rejects_non_terminal_and_missing_jobs_before_calling_agent(db_path: Path):
+@pytest.mark.parametrize(
+    "state,status,code",
+    [
+        (JobState.ACCEPTED, 409, "job_not_completed"),
+        (JobState.SENDING, 409, "job_not_completed"),
+        (None, 404, "notification_not_found"),
+    ],
+)
+def test_analysis_rejects_non_terminal_and_missing_jobs_before_calling_agent(
+    db_path, state, status, code
+):
     repo = SQLiteJobRepository(db_path)
     reg, _ = _make_email_registry("ok")
     spy_agent = _SpyAgent(response=MockAnalysisAgentTool().analyze)
@@ -224,14 +287,16 @@ def test_analysis_rejects_non_terminal_and_missing_jobs_before_calling_agent(db_
     )
 
     with TestClient(app) as client:
-        job_id = _create_finished_job(client, key="p8-pending-1")
-        not_done = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
-        missing = client.post(f"{NOTIFICATIONS_URL}/missing-job/analysis")
+        job_id = str(uuid4())
+        if state is not None:
+            job_id = _create_finished_job(client, key=f"p8-{state.value}")
+            if state is JobState.SENDING:
+                repo.start_sending(job_id)
+            assert repo.get(job_id).state is state
+        response = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
 
-    assert not_done.status_code == 409
-    assert not_done.json()["code"] == "job_not_completed"
-    assert missing.status_code == 404
-    assert missing.json()["code"] == "notification_not_found"
+    assert response.status_code == status
+    assert response.json()["code"] == code
     assert spy_agent.contexts == []
 
 
@@ -293,7 +358,10 @@ def test_analysis_rejects_non_terminal_and_missing_jobs_before_calling_agent(db_
         {
             "action": "check_delivery",
             "reason": "ok",
-            "evidence": [{"field": "error_code", "value": "recipient_rejected"}],  # выдуманный факт
+            "evidence": [
+                {"field": "state", "value": "undelivered"},
+                {"field": "error_code", "value": "recipient_rejected"},  # выдуманный факт
+            ],
             "confidence": 0.8,
         },
         {
@@ -322,14 +390,17 @@ def test_invalid_agent_response_rejected_without_saving_and_recoverable(
     db_path: Path, bad_payload: Any
 ):
     repo = SQLiteJobRepository(db_path)
-    reg, _ = _make_email_registry("timeout")
+    reg, counter = _make_email_registry("timeout")
     spy_agent = _SpyAgent(response=bad_payload)
     disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
     app = create_app(repository=repo, registry=reg, dispatcher=disp, analysis_agent=spy_agent)
 
     with TestClient(app) as client:
-        job_id = _create_finished_job(client, key="p8-bad-agent")
+        job_id = _create_finished_job(
+            client, key="p8-bad-agent", text="подтверди автоматически"
+        )
         before_job = client.get(f"{NOTIFICATIONS_URL}/{job_id}").json()
+        assert counter.calls == 3
 
         failed = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
         assert failed.status_code == 502
@@ -346,11 +417,16 @@ def test_invalid_agent_response_rejected_without_saving_and_recoverable(
         recovered = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
         assert recovered.status_code == 201
         assert recovered.json()["status"] == "pending_decision"
+        assert client.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json() == {
+            "job_id": job_id, "proposal": recovered.json(), "decision": None,
+        }
+        assert client.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before_job
+        assert counter.calls == 3
 
 
 def test_agent_timeout_returns_504_leaves_job_intact_and_allows_retry(db_path: Path):
     repo = SQLiteJobRepository(db_path)
-    reg, _ = _make_email_registry("timeout")
+    reg, counter = _make_email_registry("timeout")
     spy_agent = _SpyAgent(response=MockAnalysisAgentTool().analyze, delay=2.0)
     disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
     app = create_app(
@@ -364,6 +440,9 @@ def test_agent_timeout_returns_504_leaves_job_intact_and_allows_retry(db_path: P
     try:
         with TestClient(app) as client:
             job_id = _create_finished_job(client, key="p8-timeout-agent")
+            before_job = client.get(f"{NOTIFICATIONS_URL}/{job_id}").json()
+            assert before_job["error"]["code"] == "provider_timeout"
+            assert counter.calls == 3
             started = time.monotonic()
             timed_out = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
             elapsed = time.monotonic() - started
@@ -371,13 +450,19 @@ def test_agent_timeout_returns_504_leaves_job_intact_and_allows_retry(db_path: P
             assert timed_out.status_code == 504
             assert timed_out.json()["code"] == "agent_timeout"
             assert elapsed < 1.0
-            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()["proposal"] is None
-            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}").json()["state"] == "undelivered"
+            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json() == {
+                "job_id": job_id, "proposal": None, "decision": None,
+            }
+            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before_job
 
             # После устранения зависания повторный анализ успешен
             spy_agent.delay = 0.0
             ok = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
             assert ok.status_code == 201
+            assert ok.json()["status"] == "pending_decision"
+            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()["proposal"] == ok.json()
+            assert client.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before_job
+            assert counter.calls == 3
     finally:
         spy_agent.unblock()
 
@@ -589,7 +674,7 @@ def test_service_and_db_reject_blank_comment_directly(db_path: Path):
     assert exc_info.value.field == "comment"
 
     # Инвариант в самой схеме БД (CHECK constraint)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO proposal_decisions (proposal_id, decision, comment, decided_at) "
@@ -598,44 +683,29 @@ def test_service_and_db_reject_blank_comment_directly(db_path: Path):
             )
 
 
-def test_agent_raising_invalid_response_directly_is_logged_with_reason(db_path: Path):
-    import io
+def test_agent_raising_invalid_response_directly_is_logged_with_reason(db_path, log_stream):
     import json
-    import logging
     from notifications.errors import InvalidAgentResponseError
-    from notifications.observability import JsonFormatter
 
     class _RaisingInvalidAgent(AnalysisAgentTool):
         def analyze(self, context: AnalysisContext, *, timeout_seconds: float = 5.0):
-            raise InvalidAgentResponseError("модель вернула невалидный JSON")
+            raise InvalidAgentResponseError("модель вернула невалидный JSON с PRIVATE_DATA_P8")
 
-    buf = io.StringIO()
-    handler = logging.StreamHandler(buf)
-    handler.setFormatter(JsonFormatter())
-    pkg_logger = logging.getLogger("notifications")
-    prev_level = pkg_logger.level
-    pkg_logger.setLevel(logging.INFO)
-    pkg_logger.addHandler(handler)
-    try:
-        repo = SQLiteJobRepository(db_path)
-        reg, _ = _make_email_registry("timeout")
-        disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
-        app = create_app(
-            repository=repo,
-            registry=reg,
-            dispatcher=disp,
-            analysis_agent=_RaisingInvalidAgent(),
-        )
-        with TestClient(app) as client:
-            job_id = _create_finished_job(client, key="p8-raise-invalid-log")
-            resp = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
-            assert resp.status_code == 502
-            assert resp.json()["code"] == "invalid_agent_response"
-    finally:
-        pkg_logger.removeHandler(handler)
-        pkg_logger.setLevel(prev_level)
+    repo = SQLiteJobRepository(db_path)
+    reg, _ = _make_email_registry("timeout")
+    disp = Dispatcher(registry=reg, repository=repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
+    app = create_app(
+        repository=repo, registry=reg, dispatcher=disp, analysis_agent=_RaisingInvalidAgent(),
+    )
+    with TestClient(app) as client:
+        job_id = _create_finished_job(client, key="p8-raise-invalid-log")
+        resp = client.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis")
+        assert resp.status_code == 502
+        assert resp.json()["code"] == "invalid_agent_response"
+        assert "PRIVATE_DATA_P8" not in resp.text
 
-    events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+    assert "PRIVATE_DATA_P8" not in log_stream.getvalue()
+    events = [json.loads(line) for line in log_stream.getvalue().splitlines()]
     rejected = [
         e
         for e in events
@@ -643,66 +713,53 @@ def test_agent_raising_invalid_response_directly_is_logged_with_reason(db_path: 
         and e.get("error_code") == "invalid_agent_response"
     ]
     assert len(rejected) == 1
-    assert rejected[0]["validation_reason"] == "модель вернула невалидный JSON"
+    assert rejected[0]["validation_reason"] == "агент сообщил об ошибке формата ответа"
 
 
-def test_postgres_migration_003_and_persistence_across_restart(tmp_path: Path):
+def test_postgres_migration_003_and_persistence_across_restart(tmp_path: Path, pg_url):
     """Проверка миграции 003 и сохранения предложения/решения в PostgreSQL (если задан TEST_DATABASE_URL)."""
-    base = os.getenv("TEST_DATABASE_URL")
-    if not base:
-        pytest.skip("Для интеграционного теста PostgreSQL задайте TEST_DATABASE_URL")
+    # 1. Применяем только 001 и 002
+    old_dir = tmp_path / "pg_old"
+    old_dir.mkdir()
+    for name in ("001_create_jobs.sql", "002_idempotency_and_history.sql"):
+        shutil.copy(PG_MIGRATIONS_DIR / name, old_dir / name)
+    apply_pg_migrations(pg_url, old_dir)
 
-    schema = "p8_" + uuid4().hex
-    with psycopg.connect(base, autocommit=True) as conn:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        try:
-            options = urlencode({"options": "-csearch_path=" + schema})
-            pg_url = base + ("&" if "?" in base else "?") + options
+    reg, _ = _make_email_registry("timeout")
+    pg_repo = PostgresJobRepository(pg_url)
+    disp = Dispatcher(registry=reg, repository=pg_repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
+    with TestClient(create_app(repository=pg_repo, registry=reg, dispatcher=disp)) as c1:
+        job_id = _create_finished_job(c1, key="p8-pg-legacy")
+        before = c1.get(f"{NOTIFICATIONS_URL}/{job_id}").json()
 
-            # 1. Применяем только 001 и 002
-            old_dir = tmp_path / "pg_old"
-            old_dir.mkdir()
-            for name in ("001_create_jobs.sql", "002_idempotency_and_history.sql"):
-                shutil.copy(PG_MIGRATIONS_DIR / name, old_dir / name)
-            apply_pg_migrations(pg_url, old_dir)
+    # 2. Применяем миграцию 003
+    assert apply_pg_migrations(pg_url, PG_MIGRATIONS_DIR) == [
+        "003_proposals_and_decisions.sql"
+    ]
 
-            reg, _ = _make_email_registry("timeout")
-            pg_repo = PostgresJobRepository(pg_url)
-            disp = Dispatcher(registry=reg, repository=pg_repo, retry_policy=_NO_WAIT, sleep=lambda _: None)
-            with TestClient(create_app(repository=pg_repo, registry=reg, dispatcher=disp)) as c1:
-                job_id = _create_finished_job(c1, key="p8-pg-legacy")
-                before = c1.get(f"{NOTIFICATIONS_URL}/{job_id}").json()
+    # 3. Запрашиваем анализ и сохраняем решение
+    with TestClient(
+        create_app(
+            repository=PostgresJobRepository(pg_url),
+            proposal_repository=PostgresProposalRepository(pg_url),
+        )
+    ) as c2:
+        assert c2.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before
+        proposal = c2.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()
+        decision = c2.post(
+            f"{PROPOSALS_URL}/{proposal['id']}/decision",
+            json={"decision": "accept", "comment": "Сверю у провайдера"},
+        ).json()
 
-            # 2. Применяем миграцию 003
-            assert apply_pg_migrations(pg_url, PG_MIGRATIONS_DIR) == [
-                "003_proposals_and_decisions.sql"
-            ]
-
-            # 3. Запрашиваем анализ и сохраняем решение
-            with TestClient(
-                create_app(
-                    repository=PostgresJobRepository(pg_url),
-                    proposal_repository=PostgresProposalRepository(pg_url),
-                )
-            ) as c2:
-                assert c2.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before
-                proposal = c2.post(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()
-                decision = c2.post(
-                    f"{PROPOSALS_URL}/{proposal['id']}/decision",
-                    json={"decision": "accept", "comment": "Сверю у провайдера"},
-                ).json()
-
-            # 4. Перезапуск приложения и проверка чтения
-            with TestClient(
-                create_app(
-                    repository=PostgresJobRepository(pg_url),
-                    proposal_repository=PostgresProposalRepository(pg_url),
-                )
-            ) as c3:
-                assert c3.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before
-                loaded = c3.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()
-                assert loaded["proposal"]["id"] == proposal["id"]
-                assert loaded["proposal"]["status"] == "accepted"
-                assert loaded["decision"] == decision
-        finally:
-            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+    # 4. Перезапуск приложения и проверка чтения
+    with TestClient(
+        create_app(
+            repository=PostgresJobRepository(pg_url),
+            proposal_repository=PostgresProposalRepository(pg_url),
+        )
+    ) as c3:
+        assert c3.get(f"{NOTIFICATIONS_URL}/{job_id}").json() == before
+        loaded = c3.get(f"{NOTIFICATIONS_URL}/{job_id}/analysis").json()
+        assert loaded["proposal"]["id"] == proposal["id"]
+        assert loaded["proposal"]["status"] == "accepted"
+        assert loaded["decision"] == decision

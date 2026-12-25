@@ -36,7 +36,7 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Run tests and check coverage
+      - name: Run regression and analysis tests with coverage
         run: python -m pytest tests/ --cov --cov-report=term-missing
 
   compose-smoke:
@@ -50,23 +50,10 @@ jobs:
         run: |
           curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/livez | grep -q '"ok"'
           curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/readyz | grep -q '"ok"'
-      - name: Verify notification delivery in container
+      - name: Verify delivery, mock analysis and operator decision via HTTP
         run: |
-          ID=$(curl --fail --silent --show-error -X POST http://127.0.0.1:8000/api/v1/notifications \
-            -H 'Content-Type: application/json' \
-            -H 'Idempotency-Key: ci-compose-smoke-1' \
-            -d '{"channel":"email","recipient":"smoke@example.org","text":"Compose smoke"}' \
-            | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
-          for _ in 1 2 3 4 5; do
-            STATE=$(curl --fail --silent --show-error "http://127.0.0.1:8000/api/v1/notifications/${ID}" \
-              | python3 -c "import sys, json; print(json.load(sys.stdin)['state'])")
-            if [ "$STATE" = "delivered" ]; then
-              exit 0
-            fi
-            sleep 0.5
-          done
-          echo "Unexpected state: $STATE"
-          exit 1
+          printf 'accept\nDelivery confirmed by stub\n' | docker compose exec -T app python examples/p8_demo.py
+          docker compose logs --no-log-prefix app | grep -E '"operation": "(job_analysis|proposal_decision)"'
       - name: Run test suite inside running container
         run: docker compose exec -T app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" python -m pytest tests/ --cov --cov-report=term-missing'
       - name: Dump logs on failure
