@@ -28,6 +28,13 @@ _FORBIDDEN_EXACT_KEYS = frozenset(
         "payload",
         "recipient",
         "headers",
+        "comment",
+        "operator_comment",
+        "reason",
+        "evidence",
+        "idempotency_key",
+        "idempotency-key",
+        "request_hash",
     }
 )
 

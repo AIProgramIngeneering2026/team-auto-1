@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +37,8 @@ def validate_agent_response(
     raw: Any, context: AnalysisContext
 ) -> ValidatedProposalData:
     """Проверить ответ агента по контракту. Нарушение -> InvalidAgentResponseError."""
+    # Причина отказа попадёт в журнал и HTTP-ответ. Не подставляем в неё
+    # произвольные имена полей и значения из ответа агента.
     if not isinstance(raw, dict):
         raise InvalidAgentResponseError("ответ агента должен быть JSON-объектом")
 
@@ -50,13 +51,13 @@ def validate_agent_response(
 
     extra = keys - _REQUIRED_TOP_KEYS
     if extra:
-        raise InvalidAgentResponseError(
-            f"обнаружены запрещённые лишние поля: {', '.join(sorted(extra))}"
-        )
+        if "decision" in extra:
+            raise InvalidAgentResponseError("запрещено поле решения оператора decision")
+        raise InvalidAgentResponseError("обнаружены лишние поля ответа агента")
 
     raw_action = raw["action"]
     if not isinstance(raw_action, str) or raw_action not in _ALLOWED_ACTIONS:
-        raise InvalidAgentResponseError(f"недопустимое действие: {raw_action!r}")
+        raise InvalidAgentResponseError("действие отсутствует в списке разрешённых")
     action = ProposalAction(raw_action)
 
     raw_reason = raw["reason"]
@@ -72,11 +73,10 @@ def validate_agent_response(
     if (
         isinstance(raw_confidence, bool)
         or not isinstance(raw_confidence, (int, float))
-        or not math.isfinite(raw_confidence)
-        or not (0.0 <= float(raw_confidence) <= 1.0)
+        or not (0 <= raw_confidence <= 1)
     ):
         raise InvalidAgentResponseError(
-            f"confidence должно быть конечным числом от 0.0 до 1.0: {raw_confidence!r}"
+            "confidence должно быть конечным числом от 0.0 до 1.0"
         )
     confidence = float(raw_confidence)
 
@@ -97,13 +97,13 @@ def validate_agent_response(
         value = item["value"]
         if not isinstance(field, str) or field not in ctx_map:
             raise InvalidAgentResponseError(
-                f"поле evidence[{idx}].field ({field!r}) отсутствует в переданном контексте"
+                f"поле evidence[{idx}].field отсутствует в переданном контексте"
             )
         expected = ctx_map[field]
         # Строгая проверка типа: True != 1 и False != 0
         if type(value) is not type(expected) or value != expected:
             raise InvalidAgentResponseError(
-                f"факт evidence[{idx}] ({field}={value!r}) не совпадает с контекстом"
+                f"факт evidence[{idx}] ({field}) не совпадает с контекстом"
             )
         evidence_items.append(EvidenceItem(field=field, value=value))
 

@@ -209,10 +209,9 @@ class AnalysisService:
             )
             raise AgentTimeoutError() from None
         except InvalidAgentResponseError:
-            raise
-        except Exception as exc:
-            raise InvalidAgentResponseError(
-                f"агент завершился с исключением {type(exc).__name__}"
-            ) from None
+            # Диагностика внешнего Tool может содержать фрагменты его ответа.
+            raise InvalidAgentResponseError("агент сообщил об ошибке формата ответа") from None
+        except Exception:
+            raise InvalidAgentResponseError("агент завершился с исключением") from None
         finally:
             pool.shutdown(wait=False, cancel_futures=True)

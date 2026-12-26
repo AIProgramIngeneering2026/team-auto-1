@@ -160,3 +160,55 @@ python -m pytest tests/test_p7_log_investigation.py -v -s
 ```
 
 Подробный разбор (шаги, безопасный фрагмент журнала, исход Job, факты vs гипотезы и границы диагностики): [docs/p7/report-7.6.md](docs/p7/report-7.6.md).
+
+## Практика 8. Анализ доставки и решение оператора
+
+### Запуск из чистого клона
+
+Нужны Git и Docker Compose v2. Email отправляется во встроенную заглушку, анализ выполняет `MockAnalysisAgentTool`. Личные ключи, LLM и файл `.env` не требуются. Если на машине уже запущен PostgreSQL, перед запуском задайте свободный порт, например `$env:POSTGRES_PORT = '55432'` в PowerShell.
+
+```sh
+git clone https://github.com/AIProgramIngeneering2026/team-auto-1.git
+cd team-auto-1
+docker compose up -d --build --wait
+docker compose exec app python examples/p8_demo.py
+```
+
+[Демонстрация](docs/p3/examples/p8_demo.py) создаёт новое уведомление, дожидается `delivered` и вызывает `POST /api/v1/notifications/{id}/analysis`. Проверьте в выводе действие `no_action`, обоснование и факты в `evidence`. Предложение ждёт решения в статусе `pending_decision`.
+
+Введите `accept` или `reject`, затем непустой комментарий, например «Доставка подтверждена». Скрипт отправит решение в `POST /api/v1/proposals/{proposal_id}/decision`, прочитает обе записи через `GET /api/v1/notifications/{id}/analysis` и сверит исходный результат доставки. В консоли появятся два `X-Correlation-ID` и серверное время решения. Для другого выбора запустите демонстрацию ещё раз с новым Job.
+
+### Журнал анализа и отказа проверки
+
+Журнал запущенного API доступен через `docker compose logs --no-log-prefix app`. Следующая команда воспроизводит отказ и успешный повтор в отдельном тестовом приложении. Она выводит JSON-события в терминал и не меняет данные запущенного API.
+
+```sh
+docker compose exec -T app python -m pytest -q -s tests/test_p8_observability.py::test_analysis_and_decision_log
+```
+
+В этом прогоне mock сначала добавил поле `decision` к корректному совету. Сервис вернул HTTP 502 и не создал предложение. После исправления mock оператор отклонил совет с `confidence = 1`. Ниже приведены выбранные поля трёх событий для одного `job_id` — `fbe04348-65a0-4f32-b56b-bab0edeb2de4`.
+
+| correlation_id | operation | outcome | proposal_id | Детали |
+|---|---|---|---|---|
+| `p8-invalid` | `job_analysis` | `rejected` | — | `invalid_agent_response` — запрещено поле решения оператора decision |
+| `p8-analysis` | `job_analysis` | `created` | `f1ea0c1e-70ed-4583-8a6a-809b6db71db9` | `action=no_action` |
+| `p8-decision` | `proposal_decision` | `recorded` | `f1ea0c1e-70ed-4583-8a6a-809b6db71db9` | `decision=reject` |
+
+В каждом прогоне UUID меняются. По `correlation_id` найдите отдельный запрос, по паре `job_id` и `proposal_id` свяжите предложение с решением. Причина отказа записана в `validation_reason`. Тест проверяет, что в журнал не попали токен, ключ идемпотентности, получатель, текст уведомления, обоснование агента и комментарий оператора.
+
+### Регрессия и конкуренция
+
+Из корня запущенного проекта выполните полный набор проверок с SQLite и PostgreSQL 16, затем остановите контейнеры.
+
+```sh
+docker compose exec -T app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" python -m pytest tests/ --cov --cov-report=term-missing'
+docker compose down
+```
+
+[GitHub Actions](.github/workflows/tests.yml) запускает все тесты при PR в `main` и push в `main`, а также проверяет демонстрацию через HTTP в Compose. [Проверки конкуренции](docs/p3/tests/test_p8_concurrency.py) синхронизируют два запроса перед записью и моделируют потерю ответа после сохранения решения. [Проверки отказов](docs/p3/tests/test_p8_analysis_and_decisions.py) сверяют исход Job и число вызовов провайдера.
+
+Без Docker установите зависимости как в разделе «Запуск тестов». Из `docs/p3` можно запустить только практику 8. Без `TEST_DATABASE_URL` пропускаются варианты с PostgreSQL.
+
+```sh
+python -m pytest -q tests/test_p8_analysis_and_decisions.py tests/test_p8_concurrency.py tests/test_p8_observability.py
+```
